@@ -91,8 +91,14 @@ async def _trades(store) -> list:
     return await store.unified_trades(TradeFilter(account="main"))
 
 
-async def _orphaned(ledger, store, accounts) -> int:
+async def _orphaned(ledger, store, accounts, *, intent: bool = False) -> int:
     """The 4968 shape, in three reconcile passes because that is how the broker delivered it.
+
+    Since v0.2.0 a group opened by ``open_trade_group`` (``origin=zts``) is on the intent path
+    and files by its own signed net (``decisions/0069``): the re-fire REOPENS it and the
+    settlement then lands on it, so the orphan cannot arise there (``intent=True``, below).
+    The detector still serves every group routed by stage 1's rules, which the default
+    reproduces by filing the owner as a ``broker``-origin group holding registered orders.
 
     Pass 1 round-trips the short call and stamps the group CLOSED. Pass 2 brings the exit's
     re-fire, which the broker filled as an OPEN — it still carries submit-time intent, so it
@@ -108,6 +114,13 @@ async def _orphaned(ledger, store, accounts) -> int:
                        trade_group=trade.group_id)
         )
     owner_pk = await store.get_trade_group_id(trade.group_id)
+    if not intent:
+        from dataclasses import replace
+
+        from tt_ledger.enums import Origin
+
+        tg = await store.get_trade_group_by_id(owner_pk)
+        await store.upsert_trade_group(replace(tg, origin=Origin.BROKER))
 
     broker = MockTastyTradeClient()
     _fill(broker, order_id="O-1", action="Sell to Open", net_value="300", executed_at=T0)
@@ -178,4 +191,20 @@ async def test_a_genuinely_open_group_is_never_reported(store, accounts):
     await _sync_and_reconcile(store, accounts, broker)
 
     assert (await _trades(store))[0].status == TradeGroupStatus.OPEN.value
+    assert await find_orphan_settlement_groups(store, "main") == []
+
+
+async def test_on_the_intent_path_the_refire_reopens_its_group_and_nothing_orphans(ledger, store, accounts):
+    """``decisions/0069``: the re-fire is the group's own fill, filed by its signed net — it
+    reopens the closed group (an ``reopened`` event the checks report) and the overnight
+    expiration closes it again. No phantom group is minted."""
+    owner_pk = await _orphaned(ledger, store, accounts, intent=True)
+
+    trades = await _trades(store)
+    assert len(trades) == 1, "the settlement found its owner; no phantom group"
+    owner = await store.get_trade_group_by_id(owner_pk)
+    assert owner.status == TradeGroupStatus.MIXED.value  # closed by trade, then by expiry
+    assert owner.realized_pnl == Decimal("290")
+    events = await store.get_trade_group_events([owner_pk])
+    assert [e.event_type for e in events].count("reopened") == 1
     assert await find_orphan_settlement_groups(store, "main") == []

@@ -16,7 +16,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any
 
-from sqlalchemy import String, and_, bindparam, case, cast, func, not_, or_, select, text, update
+from sqlalchemy import String, bindparam, case, cast, func, select, text, update
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -44,8 +44,8 @@ from ..rows import (
     TransactionQuery,
     TxnRow,
     fold_open_group_legs as _fold_open_group_legs,
-    POSITION_REMOVING_SUB_TYPES,
 )
+from ..signed import net_open_magnitudes as _net_open_magnitudes, open_position_groups as _open_position_groups
 from ..schema import metadata, models
 from ..schema.namespace import pg_schema, translate_map_for
 
@@ -799,132 +799,77 @@ class SqlLedgerStore:
             total = (await session.execute(stmt)).scalar_one()
         return total if total is not None else Decimal("0")
 
-    async def get_open_position_groups(self, account: str | None = None) -> list[tuple[str, str, int]]:
+    async def group_member_transactions(
+        self,
+        *,
+        trade_group_ids: list[int] | None = None,
+        account: str | None = None,
+        open_only: bool = False,
+    ) -> list[TxnRow]:
+        """Every transaction that is a member of a group (``trade_group_id`` set), filtered
+        by group, account and the group's ``status == 'open'``. The signed reads fold these
+        in PYTHON (``tt_ledger.signed``): q(t) depends on the walk, and arithmetic over two
+        ``Money`` columns is not portable across our backends (a scaled integer on SQLite)."""
         txns = models.Transaction.__table__
         groups = models.TradeGroup.__table__
-        stmt = (
-            select(txns.c.account, txns.c.security_id, txns.c.trade_group_id)
-            .distinct()
-            .select_from(txns.join(groups, txns.c.trade_group_id == groups.c.id))
-            .where(groups.c.status == "open", txns.c.security_id.isnot(None))
-        )
+        stmt = select(txns).where(txns.c.trade_group_id.isnot(None))
+        if trade_group_ids is not None:
+            if not trade_group_ids:
+                return []
+            stmt = stmt.where(txns.c.trade_group_id.in_(trade_group_ids))
         if account is not None:
             stmt = stmt.where(txns.c.account == account)
+        if open_only:
+            stmt = stmt.where(
+                txns.c.trade_group_id.in_(select(groups.c.id).where(groups.c.status == "open"))
+            )
         async with self._sessionmaker() as session:
             rows = (await session.execute(stmt)).all()
-        return [(r.account, r.security_id, r.trade_group_id) for r in rows]
+        return [_mapping_to(TxnRow, r) for r in rows]
+
+    async def get_account_transactions(self, account: str) -> list[TxnRow]:
+        txns = models.Transaction.__table__
+        async with self._sessionmaker() as session:
+            rows = (await session.execute(select(txns).where(txns.c.account == account))).all()
+        return [_mapping_to(TxnRow, r) for r in rows]
+
+    async def get_transactions_for_orders(self, tt_order_ids: list[str]) -> list[TxnRow]:
+        if not tt_order_ids:
+            return []
+        txns = models.Transaction.__table__
+        stmt = select(txns).where(txns.c.tt_order_id.in_(tt_order_ids))
+        async with self._sessionmaker() as session:
+            rows = (await session.execute(stmt)).all()
+        return [_mapping_to(TxnRow, r) for r in rows]
+
+    async def get_account(self, nickname: str) -> AccountRow | None:
+        table = models.Account.__table__
+        async with self._sessionmaker() as session:
+            row = (await session.execute(select(table).where(table.c.nickname == nickname))).first()
+        return _mapping_to(AccountRow, row) if row is not None else None
+
+    async def get_trade_group_events(self, trade_group_ids: list[int]) -> list[EventRow]:
+        if not trade_group_ids:
+            return []
+        table = models.TradeGroupEvent.__table__
+        stmt = select(table).where(table.c.trade_group_id.in_(trade_group_ids)).order_by(table.c.id)
+        async with self._sessionmaker() as session:
+            rows = (await session.execute(stmt)).all()
+        return [_mapping_to(EventRow, r) for r in rows]
+
+    async def get_open_position_groups(self, account: str | None = None) -> list[tuple[str, str, int]]:
+        """(account, security_id, group pk) while that open group's Σ q(t) on it is not zero."""
+        rows = await self.group_member_transactions(account=account, open_only=True)
+        return _open_position_groups(rows)
 
     async def open_group_legs(self, account: str | None = None) -> list[OpenGroupLegRow]:
-        """Per-(open group, security) stake: the group's OWN net-open quantity and the
-        VWAP of its OWN opening fills. Same netting convention as ``net_open_by_group``
-        (only ``* to Open`` / ``* to Close`` move the count); the VWAP is over opening
-        fills alone, so a partially-closed leg keeps its entry basis.
-
-        The netting + VWAP are folded in PYTHON over the open book's member transactions
-        rather than aggregated in SQL. ``price * quantity`` inside SQL is not portable
-        across our two backends: ``Money`` is a native NUMERIC on Postgres but a SCALED
-        INTEGER (micro-units) on SQLite, so a product of two Money columns comes back
-        10^6 times too large there and the VWAP silently differs by backend. Folding the
-        already-typed Decimals sidesteps the whole class. The scan is bounded by the OPEN
-        book (not history) and this read refreshes on group-map reload, not per tick."""
-        txns = models.Transaction.__table__
-        groups = models.TradeGroup.__table__
-        stmt = (
-            select(
-                txns.c.account,
-                txns.c.security_id,
-                txns.c.trade_group_id,
-                txns.c.action,
-                txns.c.transaction_sub_type,
-                txns.c.quantity,
-                txns.c.price,
-            )
-            .select_from(txns.join(groups, txns.c.trade_group_id == groups.c.id))
-            .where(groups.c.status == "open", txns.c.security_id.isnot(None))
-        )
-        if account is not None:
-            stmt = stmt.where(txns.c.account == account)
-        async with self._sessionmaker() as session:
-            rows = (await session.execute(stmt)).all()
-        return _fold_open_group_legs(
-            (
-                r.account,
-                r.security_id,
-                r.trade_group_id,
-                r.action,
-                r.transaction_sub_type,
-                r.quantity,
-                r.price,
-            )
-            for r in rows
-        )
+        """Per-(open group, security) stake on signed quantity (``fold_open_group_legs``)."""
+        return _fold_open_group_legs(await self.group_member_transactions(account=account, open_only=True))
 
     async def net_open_by_group(self, trade_group_ids: list[int]) -> dict[int, dict[str, int]]:
-        if not trade_group_ids:
-            return {}
-        txns = models.Transaction.__table__
-        # Net open = Σ(opening qty) − Σ(closing qty) − the leg's settlement removal,
-        # per (group, security_id). A position leaves the book either by being traded
-        # out (``* to Close``) or by being REMOVED — expired, assigned, exercised —
-        # and only the first carries a reliable ``action``: the broker populates one
-        # on some settlement rows and not others, so netting on ``action`` alone left
-        # every unactioned settled leg reading open forever.
-        #
-        # The removal is MAX, not SUM: the physical (``Assignment``) and cash
-        # (``Cash Settled Assignment``) rows describe ONE event on one leg, and adding
-        # both drives the net negative, which callers treat as an over-closed anomaly
-        # and refuse to act on. Either row alone is also valid — a cash-settled index
-        # option can send only the cash half.
-        #
-        # ``coalesce`` is load-bearing: ``action`` is NULL (not "") on exactly the rows
-        # this clause must match, and a bare ``NOT (action LIKE ...)`` is NULL there,
-        # which silently drops them. Grouped in the DB over the indexed trade_group_id
-        # FK — one round-trip regardless of how many groups.
-        act = func.coalesce(txns.c.action, "")
-        action_nets = or_(act.like("%to Open"), act.like("%to Close"))
-        traded = func.sum(
-            case(
-                (act.like("%to Open"), txns.c.quantity),
-                (act.like("%to Close"), -txns.c.quantity),
-                else_=0,
-            )
-        )
-        removal = func.max(
-            case(
-                (
-                    and_(
-                        txns.c.transaction_sub_type.in_(POSITION_REMOVING_SUB_TYPES),
-                        not_(action_nets),
-                    ),
-                    txns.c.quantity,
-                ),
-                else_=0,
-            )
-        )
-        # Selected as two columns and subtracted in PYTHON, not combined in SQL.
-        # ``quantity`` is a ``Money`` — a native NUMERIC on Postgres but a SCALED
-        # INTEGER (micro-units) on SQLite — and an arithmetic expression over two
-        # such aggregates loses the type's result processor, so the difference comes
-        # back 10^6 times too large on SQLite while looking right on Postgres. Each
-        # aggregate decodes correctly on its own. Same reasoning, and the same remedy,
-        # as the Python fold in ``open_group_legs`` above.
-        traded = traded.label("traded")
-        removal = removal.label("removal")
-        stmt = (
-            select(txns.c.trade_group_id, txns.c.security_id, traded, removal)
-            .where(
-                txns.c.trade_group_id.in_(trade_group_ids),
-                txns.c.security_id.isnot(None),
-            )
-            .group_by(txns.c.trade_group_id, txns.c.security_id)
-        )
-        async with self._sessionmaker() as session:
-            rows = (await session.execute(stmt)).all()
-        result: dict[int, dict[str, int]] = {}
-        for r in rows:
-            net_open = int(r.traded or 0) - int(r.removal or 0)
-            result.setdefault(r.trade_group_id, {})[r.security_id] = net_open
-        return result
+        """|Σ q(t)| per (group, security) — the magnitude form kept for present callers."""
+        rows = await self.group_member_transactions(trade_group_ids=trade_group_ids)
+        return _net_open_magnitudes(rows)
 
     async def account_activity(self, f: ActivityFilter) -> list[ActivityRow]:
         txns = models.Transaction.__table__

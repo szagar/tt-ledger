@@ -279,6 +279,33 @@ def build_app():
 
         _run(_do())
 
+    @app.command("check")
+    def check(
+        ctx: typer.Context,
+        account: str = typer.Option(..., "--account", help="Account nickname."),
+        session_date: str | None = typer.Option(
+            None, "--session-date", help="ISO date of the session checked (default: today, UTC)."
+        ),
+    ) -> None:
+        """Run the invariant checks read-only (I1, I3, I4, I5, I7, reopened); exit 1 on any violation."""
+        from datetime import UTC, datetime
+
+        day = _parse_since(session_date) or datetime.now(UTC).date()
+
+        async def _do():
+            client = _open_client(ctx)
+            try:
+                return await client.check(account, session_date=day)
+            finally:
+                await client.close()
+
+        violations = _run(_do())
+        for v in violations:
+            console.print(escape(v.render()), soft_wrap=True)
+        console.print(f"{len(violations)} violation(s) in {account} for {day}")
+        if violations:
+            raise typer.Exit(code=1)
+
     @app.command("closed-positions")
     def closed_positions(
         ctx: typer.Context,

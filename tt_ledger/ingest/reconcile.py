@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from ..enums import Origin, ReviewStatus, StrategyType, TradeGroupEventType, TradeGroupStatus
 from ..rows import ActivityFilter, ActivityRow, EventRow, SyncResult, TradeFilter, TradeGroupRow, TxnRow
+from ..signed import is_removal, signed_open, walk
 from .replay import net_open_quantities, price_realized_gross
 
 logger = logging.getLogger(__name__)
@@ -182,7 +183,7 @@ async def synthesize_lapsed_settlements(
         return []
 
     open_groups = await _load_open_groups(store, account)
-    group_nets = {group.pk: _net_quantities(group.rows) for group in open_groups}
+    group_nets = {group.pk: _group_nets(group) for group in open_groups}
 
     # Securities still held open by SOME group, from the GROUPS' OWN books --
     # never the account-level net. Sibling groups routinely hold one contract in
@@ -305,12 +306,12 @@ async def heal_fully_closed_groups(
     """
     healed = 0
     for group in await _load_open_groups(store, account):
-        if not _fully_closed(group.rows):
+        if not _group_fully_closed(group):
             continue
         healed += 1
         if dry_run:
             continue
-        causes = _close_causes(group.rows)
+        causes = _group_close_causes(group)
         status = causes.pop() if len(causes) == 1 else TradeGroupStatus.MIXED
         event_ats = [r.executed_at for r in group.rows if r.executed_at is not None]
         closed_at = max(event_ats) if event_ats else None
@@ -904,6 +905,10 @@ class _OpenGroup:
 
     pk: int
     rows: list
+    #: On the intent path (opened by ``open_trade_group``, ``origin=zts``): its open or close,
+    #: status and full close come from its plain Σ q(t) (``decisions/0069``; zts-lab
+    #: ``ORDERS.md`` §5.6). A group routed heuristically keeps stage 1's clamped walk.
+    intent: bool = False
 
     def security_ids(self) -> set[str]:
         return {r.security_id for r in self.rows if r.security_id}
@@ -949,7 +954,12 @@ async def _load_open_groups(store: "LedgerStore", account: str) -> "list[_OpenGr
         pk = await store.get_trade_group_id(trade.group_id)
         if pk is None:
             continue
-        groups.append(_OpenGroup(pk=pk, rows=list(await store.get_group_transactions(pk))))
+        groups.append(
+            _OpenGroup(
+                pk=pk, rows=list(await store.get_group_transactions(pk)),
+                intent=trade.origin == Origin.ZTS,
+            )
+        )
     return groups
 
 
@@ -976,6 +986,9 @@ async def _apply_intent_rows(
         if group is None:  # the order points at a group that no longer exists -- fall back
             remaining.extend(rows)
             continue
+        if group.intent:
+            await _apply_intent_fills(store, open_groups, group, rows)
+            continue
         opening = [r for r in rows if not _is_closing(r)]
         closing = [r for r in rows if _is_closing(r)]
         if opening:
@@ -996,7 +1009,9 @@ async def _group_for_pk(store: "LedgerStore", open_groups: "list[_OpenGroup]", p
     tg = await store.get_trade_group_by_id(pk)
     if tg is None:
         return None
-    group = _OpenGroup(pk=pk, rows=list(await store.get_group_transactions(pk)))
+    group = _OpenGroup(
+        pk=pk, rows=list(await store.get_group_transactions(pk)), intent=tg.origin == Origin.ZTS,
+    )
     open_groups.append(group)
     return group
 
@@ -1008,7 +1023,7 @@ async def _refresh_group_financials(store: "LedgerStore", group: "_OpenGroup") -
     tg = await store.get_trade_group_by_id(group.pk)
     if tg is None:
         return
-    fields = await compute_group_fields(store, group.rows)
+    fields = await compute_group_fields(store, group.rows, plain=group.intent)
     await store.upsert_trade_group(
         replace(
             tg,
@@ -1044,7 +1059,7 @@ def _route_cluster(
     buckets: list[tuple[_OpenGroup, list["ActivityRow"]]] = []
     by_id: dict[int, list["ActivityRow"]] = {}
     rest: list["ActivityRow"] = []
-    remaining = {id(g): _net_quantities(g.rows) for g in open_groups}  # drawn down per assignment
+    remaining = {id(g): _group_nets(g) for g in open_groups}  # drawn down per assignment
 
     def _draw_down(sid: str, quantity: Decimal, delta: "Decimal | None") -> "_OpenGroup | None":
         """Consume ``quantity`` of a closing row against every open group it offsets, in
@@ -1208,15 +1223,49 @@ async def _apply_exit(
     if not rows:
         tg = await store.get_trade_group_by_id(group.pk)
         return _AppliedExit(
-            group=group, rows=[], fully_closed=_fully_closed(group.rows),
+            group=group, rows=[], fully_closed=_group_fully_closed(group),
             rolled=False, closed_at=tg.closed_at if tg is not None else None,
         )
     group.extend_unique(rows)
 
-    fully_closed = _fully_closed(group.rows)
+    return await _record_exit(store, group, rows, rolled_to_pk=rolled_to_pk, delivery_pk=delivery_pk)
+
+
+async def _record_exit(
+    store: "LedgerStore", group: "_OpenGroup", rows: list, *,
+    rolled_to_pk: int | None, delivery_pk: int | None = None,
+) -> "_AppliedExit":
+    """``rows`` — already attached members of ``group`` — as lifecycle events, then the
+    group's status, realized P&L and fees once it is fully closed. On an intent-path group a
+    row is an exit by the group's signed net, never its action (``decisions/0069``)."""
+    fully_closed = _group_fully_closed(group)
     event_ats = [r.executed_at for r in rows if r.executed_at is not None]
     event_at = max(event_ats) if event_ats else None
 
+    record_trade_exit = _record_intent_exit if group.intent else _record_heuristic_trade_exit
+    await record_trade_exit(store, group, rows, event_at=event_at, fully_closed=fully_closed)
+    await _record_settlement_events(store, group, rows, event_at=event_at, delivery_pk=delivery_pk)
+
+    if rolled_to_pk is not None:
+        await store.add_trade_group_event(
+            EventRow(
+                trade_group_id=group.pk, event_type=TradeGroupEventType.ROLL.value,
+                event_at=event_at, rolled_to_group_id=rolled_to_pk,
+            )
+        )
+
+    if fully_closed:
+        await _stamp_full_close(store, group, closed_at=event_at)
+
+    return _AppliedExit(
+        group=group, rows=rows, fully_closed=fully_closed,
+        rolled=rolled_to_pk is not None, closed_at=event_at,
+    )
+
+
+async def _record_heuristic_trade_exit(
+    store: "LedgerStore", group: "_OpenGroup", rows: list, *, event_at, fully_closed: bool,  # noqa: ANN001
+) -> None:
     # every routed-as-close trade row: explicit "* to Close" plus bare futures Buy/Sell
     # settlement identity wins over a stamped action: an action-bearing Receive Deliver
     # expiration belongs in the settlement bucket below, not double-counted as a trade exit
@@ -1235,6 +1284,36 @@ async def _apply_exit(
             )
         )
 
+
+async def _record_intent_exit(
+    store: "LedgerStore", group: "_OpenGroup", rows: list, *, event_at, fully_closed: bool,  # noqa: ANN001
+) -> None:
+    """The exit event of an intent-path group's new rows: every non-removal row that moved
+    the group's signed net toward zero, by the part that did (a row crossing zero is split
+    at zero in quantity, never in cash — its whole value stays on its row)."""
+    new_ids = {r.tt_transaction_id for r in rows}
+    closing = [
+        step
+        for steps in walk(group.rows).values()
+        for step in steps
+        if step.row.tt_transaction_id in new_ids and step.closing > 0 and not is_removal(step.row)
+    ]
+    if not closing:
+        return
+    event_type = TradeGroupEventType.FULL_EXIT if fully_closed else TradeGroupEventType.PARTIAL_EXIT
+    await store.add_trade_group_event(
+        EventRow(
+            trade_group_id=group.pk, event_type=event_type.value,
+            quantity_change=-sum((step.closing for step in closing), Decimal("0")),
+            premium_change=sum((_signed_net(step.row) for step in closing), Decimal("0")),
+            event_at=event_at,
+        )
+    )
+
+
+async def _record_settlement_events(
+    store: "LedgerStore", group: "_OpenGroup", rows: list, *, event_at, delivery_pk: int | None,  # noqa: ANN001
+) -> None:
     rd_rows_by_event: dict[TradeGroupEventType, list] = {}
     for r in rows:
         if _is_nontrade_close(r):
@@ -1255,38 +1334,104 @@ async def _apply_exit(
             )
         )
 
-    if rolled_to_pk is not None:
+
+async def _stamp_full_close(store: "LedgerStore", group: "_OpenGroup", *, closed_at) -> None:  # noqa: ANN001
+    """Status from the close's causes (``mixed`` when they differ), GROSS realized P&L (fees
+    added back; bare-futures legs price-based — see ``_group_realized``) and the lifecycle-
+    complete fee total. ``pnl_net`` = realized − fees is the broker's cash (zts-lab §5.6)."""
+    causes = _group_close_causes(group)
+    status = causes.pop() if len(causes) == 1 else TradeGroupStatus.MIXED
+    tg = await store.get_trade_group_by_id(group.pk)
+    if tg is None:
+        return
+    realized = await _group_realized(store, group.rows)
+    fees = sum((_row_fees(r) for r in group.rows), Decimal("0"))
+    await store.upsert_trade_group(
+        replace(tg, status=status.value, closed_at=closed_at, realized_pnl=realized, total_fees=fees)
+    )
+
+
+# ------------------------------------------------------------- the intent path (decisions/0069)
+
+
+def _group_nets(group: "_OpenGroup") -> dict[str, Decimal]:
+    """The group's net per security: plain Σ q(t) on the intent path, the clamped walk else."""
+    return signed_open(group.rows) if group.intent else _net_quantities(group.rows)
+
+
+def _plain_fully_closed(rows: list) -> bool:
+    """Every security the rows traded nets to zero by plain Σ q(t), and something opened."""
+    steps = walk(rows)
+    if not steps:
+        return False
+    opened = any(step.opening > 0 for sec in steps.values() for step in sec)
+    return opened and all((sec[-1].after if sec else 0) == 0 for sec in steps.values())
+
+
+def _group_fully_closed(group: "_OpenGroup") -> bool:
+    return _plain_fully_closed(group.rows) if group.intent else _fully_closed(group.rows)
+
+
+def _plain_close_causes(rows: list) -> "set[TradeGroupStatus]":
+    """Causes of a close by the net: a removal row that moved the net toward zero names its
+    settlement; any other row that did is a trade close (``closed``)."""
+    causes: set[TradeGroupStatus] = set()
+    for sec in walk(rows).values():
+        for step in sec:
+            if step.closing <= 0:
+                continue
+            sub_type = (step.row.transaction_sub_type or "").strip()
+            if is_removal(step.row) and sub_type in _RD_EVENT_BY_SUBTYPE:
+                causes.add(_STATUS_BY_EVENT[_RD_EVENT_BY_SUBTYPE[sub_type]])
+            else:
+                causes.add(TradeGroupStatus.CLOSED)
+    return causes or {TradeGroupStatus.CLOSED}
+
+
+def _group_close_causes(group: "_OpenGroup") -> "set[TradeGroupStatus]":
+    if group.intent:
+        return _plain_close_causes(group.rows)
+    causes = _close_causes(group.rows)
+    return causes or {TradeGroupStatus.CLOSED}
+
+
+async def _apply_intent_fills(
+    store: "LedgerStore", open_groups: "list[_OpenGroup]", group: "_OpenGroup", rows: list,
+) -> None:
+    """A registered order's rows on its intent-path group (``decisions/0069``): every row is
+    the group's member, and opens or closes by the group's own signed net — never its action.
+    A row that crosses zero closes as far as zero and opens the rest. A registered fill on a
+    group that is no longer open reopens it (``reopened``, which the checks report)."""
+    members = {r.tt_transaction_id for r in group.rows}
+    rows = [r for r in rows if r.tt_transaction_id not in members]
+    if not rows:
+        return
+    await store.attach_transactions_to_trade_group([r.tt_transaction_id for r in rows], group.pk)
+    group.extend_unique(rows)
+
+    fully_closed = _group_fully_closed(group)
+    event_ats = [r.executed_at for r in rows if r.executed_at is not None]
+    event_at = max(event_ats) if event_ats else None
+
+    tg = await store.get_trade_group_by_id(group.pk)
+    if tg is not None and tg.status != TradeGroupStatus.OPEN.value and not fully_closed:
+        await store.upsert_trade_group(replace(tg, status=TradeGroupStatus.OPEN.value, closed_at=None, realized_pnl=None))
         await store.add_trade_group_event(
             EventRow(
-                trade_group_id=group.pk, event_type=TradeGroupEventType.ROLL.value,
-                event_at=event_at, rolled_to_group_id=rolled_to_pk,
+                trade_group_id=group.pk, event_type=TradeGroupEventType.REOPENED.value,
+                event_at=event_at, notes=f"registered fill on a {tg.status} group",
             )
         )
+        logger.warning("reopened trade group %d (was %s) by a registered fill", group.pk, tg.status)
 
+    # Every batch: the fields are a function of the member set (``compute_group_fields``).
+    await _refresh_group_financials(store, group)
+
+    await _record_intent_exit(store, group, rows, event_at=event_at, fully_closed=fully_closed)
     if fully_closed:
-        causes = _close_causes(group.rows)
-        status = causes.pop() if len(causes) == 1 else TradeGroupStatus.MIXED
-        tg = await store.get_trade_group_by_id(group.pk)
-        if tg is not None:
-            # GROSS realized P&L (fees added back; futures legs price-based — see
-            # _group_realized) + the lifecycle-complete fee total — total_fees was
-            # previously stamped from the OPENING cluster only and never updated when
-            # closes attached, so live groups under-counted their fees on top of
-            # realized_pnl already netting them. Position-level cost-basis P&L stays
-            # replay's job.
-            realized = await _group_realized(store, group.rows)
-            fees = sum((_row_fees(r) for r in group.rows), Decimal("0"))
-            await store.upsert_trade_group(
-                replace(
-                    tg, status=status.value, closed_at=event_at,
-                    realized_pnl=realized, total_fees=fees,
-                )
-            )
-
-    return _AppliedExit(
-        group=group, rows=rows, fully_closed=fully_closed,
-        rolled=rolled_to_pk is not None, closed_at=event_at,
-    )
+        await _stamp_full_close(store, group, closed_at=event_at)
+        if group in open_groups:
+            open_groups.remove(group)
 
 
 async def _link_cross_cluster_rolls(
@@ -1340,7 +1485,20 @@ async def _same_option_types(store: "LedgerStore", a_rows: list, b_rows: list) -
     return a_types == b_types if (a_types and b_types) else True
 
 
-async def compute_group_fields(store: "LedgerStore", cluster: "list[ActivityRow]") -> dict:
+def _plain_peaks(rows: list) -> dict[str, Decimal]:
+    """Peak |Σ q(t)| per security over the walk — the intent path's held size."""
+    return {
+        sid: max((abs(step.after) for step in steps), default=Decimal("0"))
+        for sid, steps in walk(rows).items()
+    }
+
+
+def _opening_rows(rows: list) -> list:
+    """The rows with an opening part (they moved the walk's holding away from zero)."""
+    return [step.row for steps in walk(rows).values() for step in steps if step.opening > 0]
+
+
+async def compute_group_fields(store: "LedgerStore", cluster: "list[ActivityRow]", *, plain: bool = False) -> dict:
     """A cluster of transactions -> the TradeGroupRow fields derivable purely from them
     (underlying, security_id, strategy_type, leg_count, total_premium, total_fees, quantity,
     executed_at). Shared between reconcile's group-creation and remap's regroup recompute —
@@ -1357,7 +1515,7 @@ async def compute_group_fields(store: "LedgerStore", cluster: "list[ActivityRow]
         if sec is not None:
             securities[security_id] = sec
 
-    peaks = _peak_exposures(cluster)
+    peaks = _plain_peaks(cluster) if plain else _peak_exposures(cluster)
 
     def _fallback_quantity(security_id: str) -> Decimal:
         row_qtys = [abs(r.quantity) for r in cluster if r.security_id == security_id and r.quantity is not None]
@@ -1376,8 +1534,12 @@ async def compute_group_fields(store: "LedgerStore", cluster: "list[ActivityRow]
     ]
 
     underlying = next((row.underlying for row in cluster if row.underlying), None)
-    total_premium = sum((_signed_net(row) for row in cluster if row.net_value is not None), Decimal("0"))
-    total_fees = sum((_row_fees(row) for row in cluster), Decimal("0"))
+    # The intent path's premium and fees are its OPENING rows' (each row whole — no cash
+    # split), a function of the member set alone, so the same facts in any arrival order give
+    # the same group (I2); the full close stamps the lifecycle's fees over every member.
+    priced = _opening_rows(cluster) if plain else cluster
+    total_premium = sum((_signed_net(row) for row in priced if row.net_value is not None), Decimal("0"))
+    total_fees = sum((_row_fees(row) for row in priced), Decimal("0"))
     # the size the group actually held, not the largest single fill
     quantity = max(peaks.values()) if peaks else (
         max((abs(r.quantity) for r in cluster if r.quantity is not None), default=None)

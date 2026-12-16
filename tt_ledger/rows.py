@@ -222,21 +222,19 @@ class PositionRow:
 
 @dataclass
 class OpenGroupLegRow:
-    """One open trade group's OWN stake in a security, replayed from that group's own
-    transactions.
+    """One open trade group's OWN stake in a security, from that group's own transactions.
 
     ``positions`` holds one row per (account, security_id) because the broker aggregates
     every lot of a contract into a single position — so when two open groups hold the same
     strike (A/B arms of one strategy, laddered entries), the account-wide position view
-    cannot say which group owns what. This row can: ``net_open`` is the group's own
-    Σ(opening qty) − Σ(closing qty), and ``average_open_price`` is the VWAP of the group's
-    OWN opening fills, not the blend across sibling groups.
+    cannot say which group owns what. This row can.
 
-    ``net_open`` is a MAGNITUDE — how much of the leg is still open, the same
-    direction-blind convention as ``net_open_by_group`` (which clamps closing quantities,
-    where the group's own single direction makes the sign redundant). ``direction`` carries
-    the way this group holds the leg, and ``signed_net_open`` combines the two; anything
-    comparing claims ACROSS groups needs the signed form.
+    Signed quantity (v0.2.0; zts-lab ``ORDERS.md`` §5.6): the stake is the group's Σ q(t) on
+    the security (``tt_ledger.signed``) — buys +, sells −, removals toward zero — never read
+    from the action's open/close label. ``signed_net_open`` is that sum (long +, short −),
+    ``net_open`` its magnitude and ``direction`` its sign. ``average_open_price`` is the
+    quantity-weighted price of the parts of the group's fills that moved its holding AWAY
+    from zero, so scaling out never moves the entry basis.
 
     Consumers attribute a pooled position row across its claiming groups with these
     shares — per-group quantity, cost basis, and therefore per-group unrealized P&L
@@ -251,74 +249,49 @@ class OpenGroupLegRow:
 
     @property
     def signed_net_open(self) -> int:
-        """The stake as a signed position — negative when the group holds it short.
+        """The stake as a signed position: the group's Σ q(t), negative when held short.
 
         Magnitudes cannot be summed across sibling groups: one contract is routinely a
         short call in one group's condor and a long wing in another's (laddered entries
-        into a shared expiry), so Σ``net_open`` exceeds the broker's net and a consumer
-        reconciling the two would wrongly conclude the claims don't add up."""
+        into a shared expiry); sum the signed form to compare with the broker's net."""
         return -self.net_open if self.direction == "Short" else self.net_open
 
 
-def fold_open_group_legs(records) -> "list[OpenGroupLegRow]":
-    """``(account, security_id, trade_group_id, action, transaction_sub_type, quantity,
-    price)`` tuples → one ``OpenGroupLegRow`` per (account, security, group).
+def fold_open_group_legs(rows) -> "list[OpenGroupLegRow]":
+    """Transaction rows (``TxnRow``-shaped, each with its ``trade_group_id``) → one
+    ``OpenGroupLegRow`` per (account, security, group), zero stakes included.
 
-    The single netting/VWAP implementation both stores share, so the SQL and in-memory
-    backends cannot drift. ``net_open`` is Σ(opening qty) − Σ(closing qty) − the leg's
-    settlement removal, where a removal is any ``POSITION_REMOVING_SUB_TYPES`` row whose
-    ``action`` did not already net it (see ``is_position_removal``). The removal is taken
-    ONCE PER LEG via ``max``, not summed: the physical + cash-settled pair describes one
-    event, and adding both would drive the leg negative.
+    The single implementation both stores share, so the SQL and in-memory backends cannot
+    drift: each group is walked over its own rows by ``tt_ledger.signed`` (§5.5's q(t) and
+    walk order)."""
+    from .signed import walk
 
-    ``average_open_price`` is the quantity-weighted mean of the OPENING fills only, so
-    scaling out of a leg never moves its entry basis.
-
-    ``direction`` comes from the sign of the group's OWN opening fills — ``Sell to Open``
-    short, ``Buy to Open`` long — so a caller can tell a sold strike from a bought wing at
-    the same strike. It is tracked separately from ``net_open`` rather than folded into it
-    because that magnitude is the load-bearing "how much is still open" number for close
-    clamping, and closes (``Buy to Close`` of a short, ``Sell to Close`` of a long) reduce
-    it regardless of which way the leg is held."""
-    # [traded net, opening qty, Σ price×qty, signed opening qty, settlement removal]
-    acc: dict[tuple[str, str, int], list[Decimal]] = {}
-    for account, security_id, trade_group_id, action, sub_type, quantity, price in records:
-        if security_id is None or trade_group_id is None:
+    by_group: dict[tuple[str, int], list] = {}
+    for row in rows:
+        if row.security_id is None or row.trade_group_id is None:
             continue
-        verb = (action or "").strip()
-        qty = Decimal(str(quantity or 0))
-        slot = acc.setdefault(
-            (account, security_id, trade_group_id),
-            [Decimal(0), Decimal(0), Decimal(0), Decimal(0), Decimal(0)],
-        )
-        if verb.endswith("to Open"):
-            slot[0] += qty
-            slot[1] += qty
-            slot[3] += -qty if verb.lower().startswith("sell") else qty
-            if price is not None:
-                slot[2] += Decimal(str(price)) * qty
-        elif verb.endswith("to Close"):
-            slot[0] -= qty
-        elif is_position_removal(action, sub_type):
-            # max, not +=: the physical and cash-settled rows are one event.
-            slot[4] = max(slot[4], qty)
-    return [
-        OpenGroupLegRow(
-            account=account,
-            security_id=security_id,
-            trade_group_id=trade_group_id,
-            net_open=int(net - removal),
-            average_open_price=(notional / open_qty) if open_qty else None,
-            direction="Short" if signed_open < 0 else "Long",
-        )
-        for (account, security_id, trade_group_id), (
-            net,
-            open_qty,
-            notional,
-            signed_open,
-            removal,
-        ) in acc.items()
-    ]
+        by_group.setdefault((row.account, row.trade_group_id), []).append(row)
+    out: list[OpenGroupLegRow] = []
+    for (account, trade_group_id), group_rows in by_group.items():
+        for security_id, steps in walk(group_rows).items():
+            net = steps[-1].after if steps else Decimal(0)
+            open_qty = Decimal(0)
+            notional = Decimal(0)
+            for step in steps:
+                if step.opening and step.row.price is not None:
+                    open_qty += step.opening
+                    notional += Decimal(str(step.row.price)) * step.opening
+            out.append(
+                OpenGroupLegRow(
+                    account=account,
+                    security_id=security_id,
+                    trade_group_id=trade_group_id,
+                    net_open=int(abs(net)),
+                    average_open_price=(notional / open_qty) if open_qty else None,
+                    direction="Short" if net < 0 else "Long",
+                )
+            )
+    return out
 
 
 @dataclass
@@ -561,6 +534,48 @@ class ActivityRow:
     origin: Origin | None = None  # from the joined order; None when unreconciled
     review_status: ReviewStatus | None = None  # from the joined trade_group
     order_trade_group_id: int | None = None  # the joined ORDER's group -- submit-time intent
+
+
+@dataclass
+class OrderTxnRow:
+    """One transaction of an order, with the group it lies in and its action — the read
+    zts-live's I6 and I8 join to the order event log (zts-lab ``ORDERS.md`` §5.6).
+    ``group_id`` is the group's public UUID (``trade_groups.group_id``), None when the row
+    lies in no group; ``q`` is its signed quantity, walked over the order's own rows."""
+
+    tt_transaction_id: str
+    tt_order_id: str | None
+    account: str
+    security_id: str | None
+    transaction_type: str | None
+    transaction_sub_type: str | None
+    action: str | None
+    quantity: Decimal | None
+    q: Decimal
+    group_id: str | None
+    executed_at: datetime | None
+
+
+@dataclass
+class PnlCrosscheckRow:
+    """A group whose cash figure needs the operator's eye (``LedgerClient.pnl_crosscheck``):
+    a closed group whose ``cash_pnl_net`` (Σ net value, the reported figure) differs from the
+    sum of its ``closed_positions`` rows' ``pnl_net`` (lots replayed at prices), or a group
+    holding a bare future, whose legs are priced, not cash, until stage 2
+    (``decisions/0072`` item 3). A list, never a page."""
+
+    group_id: str
+    account: str
+    status: str
+    cash_pnl_net: Decimal
+    closed_positions_pnl_net: Decimal | None
+    reasons: list[str]
+
+    @property
+    def difference(self) -> Decimal | None:
+        if self.closed_positions_pnl_net is None:
+            return None
+        return self.cash_pnl_net - self.closed_positions_pnl_net
 
 
 # --- inputs / filters / results ---------------------------------------------------
