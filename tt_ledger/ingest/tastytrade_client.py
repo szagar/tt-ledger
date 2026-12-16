@@ -52,7 +52,7 @@ class TastyTradeClient:
         client_secret: str,
         refresh_token: str,
         base_url: str = PRODUCTION_URL,
-        user_agent: str = "tt-ledger/0.1.0",
+        user_agent: str = "tt-ledger/0.2.0",
     ) -> None:
         try:
             import httpx
@@ -78,7 +78,7 @@ class TastyTradeClient:
 
     @classmethod
     def from_login_config(
-        cls, config: "LoginConfig", *, base_url: str = PRODUCTION_URL, user_agent: str = "tt-ledger/0.1.0",
+        cls, config: "LoginConfig", *, base_url: str = PRODUCTION_URL, user_agent: str = "tt-ledger/0.2.0",
     ) -> "TastyTradeClient":
         """Build a client from an ``AccountMapper``/``accounts.toml``-loaded ``LoginConfig``."""
         return cls(

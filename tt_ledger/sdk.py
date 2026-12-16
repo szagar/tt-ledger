@@ -37,17 +37,24 @@ from .rows import (
     OrderDetail,
     OrderFilter,
     OrderRow,
+    OrderTxnRow,
     SyncResult,
     TradeFilter,
     TradeGroupRow,
     TransactionQuery,
     trade_group_to_row,
 )
+from .signed import q_by_transaction as _q_by_transaction
+from .signed import signed_open_by_group as _signed_open_by_group
+from .signed import walk_key as _walk_key
 from .store import make_store
 
 if TYPE_CHECKING:
     from typing import Callable
 
+    from collections.abc import Mapping
+
+    from .checks import CheckResult
     from .identity import AccountMapper, SecurityResolver
     from .ingest.broker import BalanceMessage, BrokerClient, BrokerTransaction
     from .ingest.reconcile import SettlementPriceResolver
@@ -59,6 +66,7 @@ if TYPE_CHECKING:
         FillEvent,
         OpenGroupLegRow,
         OrderInput,
+        PnlCrosscheckRow,
         PositionRow,
         SecurityRow,
         TradeRow,
@@ -475,6 +483,100 @@ class LedgerClient:
         dividends) still contribute 0. Groups with no transactions are absent from the
         result (``.get(pk)`` is ``None``)."""
         return await self._store.net_open_by_group(trade_group_ids)
+
+    async def signed_open_by_group(self, trade_group_ids: list[int]) -> "dict[int, dict[str, int]]":
+        """``trade_group_id -> {security_id: Σ q(t)}`` — each group's signed open quantity per
+        security from its OWN transactions, long + and short − (zts-lab ``ORDERS.md`` §5.5's
+        q(t) and walk, §5.6). Every security the group traded is present, zero included;
+        groups with no transactions are absent. Never read from the action's open/close
+        label (``decisions/0034`` item 5)."""
+        rows = await self._store.group_member_transactions(trade_group_ids=trade_group_ids)
+        return {
+            pk: {sid: int(net) for sid, net in nets.items()}
+            for pk, nets in _signed_open_by_group(rows).items()
+        }
+
+    async def group_positions(self, account: str) -> "dict[int, dict[str, int]]":
+        """``signed_open_by_group``'s map for every OPEN group of ``account``."""
+        rows = await self._store.group_member_transactions(account=account, open_only=True)
+        return {
+            pk: {sid: int(net) for sid, net in nets.items()}
+            for pk, nets in _signed_open_by_group(rows).items()
+        }
+
+    async def order_transactions(self, tt_order_ids: list[str]) -> "dict[str, list[OrderTxnRow]]":
+        """``tt_order_id -> [its transactions]``, each with its action, its signed quantity and
+        the public ``group_id`` it lies in — what zts-live's I6 and I8 join to the order event
+        log (§5.6). Orders with no transaction are absent."""
+        rows = await self._store.get_transactions_for_orders(tt_order_ids)
+        group_ids: dict[int, str | None] = {}
+        for pk in {r.trade_group_id for r in rows if r.trade_group_id is not None}:
+            tg = await self._store.get_trade_group_by_id(pk)
+            group_ids[pk] = tg.group_id if tg is not None else None
+        by_order: dict[str, list] = {}
+        for r in rows:
+            by_order.setdefault(r.tt_order_id, []).append(r)
+        out: dict[str, list[OrderTxnRow]] = {}
+        for tt_order_id, order_rows in by_order.items():
+            q = _q_by_transaction(order_rows)
+            out[tt_order_id] = [
+                OrderTxnRow(
+                    tt_transaction_id=r.tt_transaction_id, tt_order_id=r.tt_order_id, account=r.account,
+                    security_id=r.security_id, transaction_type=r.transaction_type,
+                    transaction_sub_type=r.transaction_sub_type, action=r.action, quantity=r.quantity,
+                    q=q.get(r.tt_transaction_id, Decimal(0)),
+                    group_id=group_ids.get(r.trade_group_id) if r.trade_group_id is not None else None,
+                    executed_at=r.executed_at,
+                )
+                for r in sorted(order_rows, key=_walk_key)
+            ]
+        return out
+
+    async def group_orders(self, group_id: str) -> "list[OrderRow]":
+        """A group's orders, each with its ``origin`` — what zts-live's I9 reads (§5.6)."""
+        pk = await self._store.get_trade_group_id(group_id)
+        if pk is None:
+            return []
+        return [row for _, row in await self._store.get_group_orders_with_ids(pk)]
+
+    async def pnl_crosscheck(self, account: str) -> "list[PnlCrosscheckRow]":
+        """The realized figure's cross-check, a list for the operator and never a page (§5.6):
+        each closed group whose cash figure (``pnl_net``, Σ n(t) over its members) differs
+        from the sum of its ``closed_positions`` rows' ``pnl_net`` — or which has no such rows —
+        and each group holding a bare future, priced until stage 2 (``decisions/0072`` item 3).
+        ``closed_positions`` mis-values cash-settled rows and drops legs ended by expiry or
+        assignment; this lists those differences and nothing fixes them."""
+        from .checks import pnl_crosscheck
+
+        return await pnl_crosscheck(self._store, account)
+
+    async def check(
+        self,
+        account: str,
+        *,
+        session_date: "date",
+        now: "datetime | None" = None,
+        broker_positions: "Mapping[str, Decimal | int] | None" = None,
+    ) -> "CheckResult":
+        """The invariant checks' runner, read-only (``tt_ledger.checks.run``). I3 compares
+        ``broker_positions`` — the broker's positions read fresh by the caller,
+        ``{security_id: signed qty}`` — and is ``unread`` without them."""
+        from .checks import run
+
+        return await run(
+            self._store, account, session_date=session_date, now=now, broker_positions=broker_positions,
+        )
+
+    async def read_broker_positions(self, account: str) -> "dict[str, Decimal]":
+        """The broker's positions for ``account`` read now (``GET /accounts/{a}/positions``,
+        read-only) through this client's broker connection, as ``check`` takes them. Raises
+        when no broker client was given or the read fails."""
+        from .checks import signed_broker_positions
+
+        if self._client is None:
+            raise RuntimeError("no broker client: pass client= to LedgerClient to read positions")
+        positions = await self._client.get_positions(self._accounts.to_account_number(account))
+        return signed_broker_positions(positions, self._resolver)
 
     async def position(self, account: str, security_id: str) -> "PositionRow | None":
         return await self._store.get_position(account, security_id)

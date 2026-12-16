@@ -87,6 +87,9 @@ class TradeGroupEventType(StrEnum):
     EXPIRATION = "expiration"
     ASSIGNMENT = "assignment"
     EXERCISE = "exercise"
+    # A registered fill landed on a group that was no longer open, and reopened it
+    # (decisions/0069; zts-lab ORDERS.md §5.6). The invariant checks report it.
+    REOPENED = "reopened"
 
 
 class ProductType(StrEnum):

@@ -38,8 +38,8 @@ from ..rows import (
     TransactionQuery,
     TxnRow,
     fold_open_group_legs,
-    is_position_removal,
 )
+from ..signed import net_open_magnitudes, open_position_groups
 
 T = TypeVar("T")
 
@@ -335,52 +335,48 @@ class InMemoryStore:
         rows = [txn for _, txn in self._transactions.all() if txn.trade_group_id == trade_group_id]
         return sorted(rows, key=lambda t: (t.executed_at is None, t.executed_at))
 
+    async def group_member_transactions(
+        self,
+        *,
+        trade_group_ids: list[int] | None = None,
+        account: str | None = None,
+        open_only: bool = False,
+    ) -> list[TxnRow]:
+        wanted = set(trade_group_ids) if trade_group_ids is not None else None
+        out = []
+        for _, txn in self._transactions.all():
+            if txn.trade_group_id is None:
+                continue
+            if wanted is not None and txn.trade_group_id not in wanted:
+                continue
+            if account is not None and txn.account != account:
+                continue
+            if open_only:
+                group = self._trade_groups.get(txn.trade_group_id)
+                if group is None or (group.status or "") != "open":
+                    continue
+            out.append(txn)
+        return out
+
+    async def get_account_transactions(self, account: str) -> list[TxnRow]:
+        return [txn for _, txn in self._transactions.all() if txn.account == account]
+
+    async def get_transactions_for_orders(self, tt_order_ids: list[str]) -> list[TxnRow]:
+        wanted = set(tt_order_ids)
+        return [txn for _, txn in self._transactions.all() if txn.tt_order_id in wanted]
+
+    async def get_account(self, nickname: str) -> AccountRow | None:
+        return self._accounts.get_by_key(nickname)
+
+    async def get_trade_group_events(self, trade_group_ids: list[int]) -> list[EventRow]:
+        wanted = set(trade_group_ids)
+        return [ev for _, ev in self._events.all() if ev.trade_group_id in wanted]
+
     async def open_group_legs(self, account: str | None = None) -> list[OpenGroupLegRow]:
-        open_ids = {
-            row_id for row_id, tg in self._trade_groups.all() if (tg.status or "") == "open"
-        }
-        return fold_open_group_legs(
-            (
-                txn.account,
-                txn.security_id,
-                txn.trade_group_id,
-                txn.action,
-                txn.transaction_sub_type,
-                txn.quantity,
-                txn.price,
-            )
-            for _, txn in self._transactions.all()
-            if txn.trade_group_id in open_ids
-            and (account is None or txn.account == account)
-        )
+        return fold_open_group_legs(await self.group_member_transactions(account=account, open_only=True))
 
     async def net_open_by_group(self, trade_group_ids: list[int]) -> dict[int, dict[str, int]]:
-        wanted = set(trade_group_ids)
-        traded: dict[int, dict[str, int]] = {}
-        # Settlement removals are collected separately and applied once per leg —
-        # the physical + cash-settled rows are one event, so summing them would
-        # drive the leg negative (callers read that as an over-closed anomaly).
-        removed: dict[int, dict[str, int]] = {}
-        for _, txn in self._transactions.all():
-            if txn.trade_group_id not in wanted or txn.security_id is None:
-                continue
-            action = (txn.action or "").strip()
-            qty = int(txn.quantity or 0)
-            if action.endswith("to Open"):
-                delta = qty
-            elif action.endswith("to Close"):
-                delta = -qty
-            else:
-                delta = 0
-                if is_position_removal(txn.action, txn.transaction_sub_type):
-                    group_rm = removed.setdefault(txn.trade_group_id, {})
-                    group_rm[txn.security_id] = max(group_rm.get(txn.security_id, 0), qty)
-            group = traded.setdefault(txn.trade_group_id, {})
-            group[txn.security_id] = group.get(txn.security_id, 0) + delta
-        for tg_id, legs in traded.items():
-            for security_id in legs:
-                legs[security_id] -= removed.get(tg_id, {}).get(security_id, 0)
-        return traded
+        return net_open_magnitudes(await self.group_member_transactions(trade_group_ids=trade_group_ids))
 
     async def query_orders(self, f: OrderFilter) -> list[OrderRow]:
         return [row for _, row in await self.query_orders_with_ids(f)]
@@ -513,17 +509,7 @@ class InMemoryStore:
         return total
 
     async def get_open_position_groups(self, account: str | None = None) -> list[tuple[str, str, int]]:
-        seen: set[tuple[str, str, int]] = set()
-        for _, txn in self._transactions.all():
-            if txn.trade_group_id is None or txn.security_id is None:
-                continue
-            if account is not None and txn.account != account:
-                continue
-            group = self._trade_groups.get(txn.trade_group_id)
-            if group is None or group.status != "open":
-                continue
-            seen.add((txn.account, txn.security_id, txn.trade_group_id))
-        return sorted(seen)
+        return open_position_groups(await self.group_member_transactions(account=account, open_only=True))
 
     async def account_activity(self, f: ActivityFilter) -> list[ActivityRow]:
         out = []
