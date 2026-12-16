@@ -184,7 +184,13 @@ async def test_i3_i4_i5_hold_on_every_generated_stream(seed):
     store = InMemoryStore()
     await _run(store, seed, shuffle=True)
     txns = await store.get_account_transactions("main")
-    assert await check_i3(store, "main", txns) == []
+    # The broker's side: what the generated fills leave the account holding.
+    _, facts = _stream(seed)
+    held: dict[str, Decimal] = {}
+    for f in facts:
+        sign = 1 if f.txn.action.startswith("Buy") else -1
+        held[f.txn.symbol] = held.get(f.txn.symbol, Decimal(0)) + sign * f.txn.quantity
+    assert await check_i3(store, "main", txns, {s: q for s, q in held.items() if q}) == []
     assert await check_i4(store, "main", txns) == []
     # The legs expire 2026-12-14: before then I5 has nothing to say; after it, an open leg
     # is a violation unless its group closed.

@@ -45,7 +45,9 @@ class LedgerClient:
     async def order_transactions(self, tt_order_ids: list[str]) -> dict[str, list[OrderTxnRow]]    # for zts-live's I6/I8
     async def group_orders(self, group_id: str) -> list[OrderRow]                                  # for zts-live's I9
     async def pnl_crosscheck(self, account: str) -> list[PnlCrosscheckRow]                         # cash vs closed_positions; a list
-    async def check(self, account: str, *, session_date: date) -> list[Violation]                  # I1, I3, I4, I5, I7, reopened
+    async def read_broker_positions(self, account: str) -> dict[str, Decimal]                     # GET /accounts/{a}/positions now, read-only, signed
+    async def check(self, account: str, *, session_date: date,
+                    broker_positions: Mapping[str, Decimal] | None = None) -> CheckResult      # I1, I3 (fresh read, else unread), I4, I5, I7, reopened
     async def latest_balance(self, account: str) -> BalanceSnapshotRow | None
     async def balances(self, account: str, *, since: date | None = None, until: date | None = None) -> list[BalanceSnapshotRow]
 

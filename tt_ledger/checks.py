@@ -7,6 +7,13 @@ the order event log and run in zts-live, on ``LedgerClient.order_transactions`` 
 ``group_orders``. Tolerance is exact equality: quantities are integers, money ``Decimal`` at
 the store's scale, compared unrounded.
 
+**I3's broker side is a fresh read** (zts-lab §5.6, the operator, 2026-12-16): the broker's
+positions read when the check runs (``GET /accounts/{a}/positions``, read-only), passed as
+``broker_positions`` — never the stored ``positions`` table, which the pull upserts and never
+clears, so it can keep a row the broker stopped reporting. Without them (not passed, or the
+read failed) I3 is **unread** for that run: named in ``CheckResult.unread``, neither a pass
+nor a violation.
+
 The runner writes nothing to the store it reads. I7's recomputation loads the account's
 facts into an ``InMemoryStore`` and runs tt-ledger's own ``reconcile`` and
 ``rebuild_positions`` there. zts-live runs it as ``ledger-check`` under the read role and
@@ -18,7 +25,7 @@ pull's transactions; between the two pulls of one sync they can differ.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -68,6 +75,31 @@ class Violation:
         ).replace("  ", " ")
 
 
+class CheckResult(list):
+    """``run``'s result: a list of ``Violation`` — iterate, ``len`` and compare it as one — plus
+    ``unread``, the invariants that were neither checked nor violated this run (``"I3"`` when
+    no fresh broker positions were given for a live account). An empty result with an empty
+    ``unread`` is a clean run."""
+
+    def __init__(self, violations: Iterable[Violation] = (), unread: Iterable[str] = ()) -> None:
+        super().__init__(violations)
+        self.unread: list[str] = list(unread)
+
+
+def signed_broker_positions(positions: Iterable[Any], resolver: Any = None) -> dict[str, Decimal]:
+    """The broker's positions (``BrokerPosition``, as ``get_positions`` returns them) as
+    ``{security_id: signed quantity}`` — the shape ``run``'s ``broker_positions`` takes.
+    ``resolver`` maps the broker's symbol to the ledger's ``security_id`` (the ledger's own
+    resolver; the vendor symbol when None)."""
+    out: dict[str, Decimal] = {}
+    for p in positions:
+        sid = resolver.resolve(p.symbol, p.instrument_type).security_id if resolver is not None else p.symbol
+        qty = abs(Decimal(p.quantity or 0))
+        signed = -qty if (p.quantity_direction or "").lower() == "short" else qty
+        out[sid] = out.get(sid, _ZERO) + signed
+    return out
+
+
 async def is_paper(store: "LedgerStore", account: str) -> bool:
     """A paper account (``env = paper`` in the account registry): no broker behind it."""
     row = await store.get_account(account)
@@ -81,20 +113,29 @@ async def run(
     session_date: date,
     now: datetime | None = None,
     sync_interval: timedelta = DEFAULT_SYNC_INTERVAL,
-) -> list[Violation]:
-    """Every stage-1 invariant tt-ledger runs, over one account. Read-only."""
+    broker_positions: Mapping[str, Decimal | int] | None = None,
+) -> CheckResult:
+    """Every stage-1 invariant tt-ledger runs, over one account. Read-only.
+
+    ``broker_positions`` is the broker's position per ``security_id``, signed (long +,
+    short −), read fresh when the check runs (``signed_broker_positions``); a security the
+    broker does not report is flat. None leaves a live account's I3 ``unread``."""
     paper = await is_paper(store, account)
     txns = await store.get_account_transactions(account)
     out: list[Violation] = []
+    unread: list[str] = []
     out += await check_i1(store, account, txns, paper=paper, now=now, sync_interval=sync_interval)
     if not paper:
-        out += await check_i3(store, account, txns)
+        if broker_positions is None:
+            unread.append("I3")
+        else:
+            out += await check_i3(store, account, txns, broker_positions)
     out += await check_i4(store, account, txns)
     out += await check_i5(store, account, txns, session_date=session_date)
     if paper:
         out += await check_i7(store, account)
     out += await check_reopened(store, account, session_date=session_date)
-    return out
+    return CheckResult(out, unread)
 
 
 # --------------------------------------------------------------------------------------- I1
@@ -179,15 +220,15 @@ async def check_i1(
 # --------------------------------------------------------------------------------------- I3
 
 
-async def check_i3(store: "LedgerStore", account: str, txns: list["TxnRow"]) -> list[Violation]:
+async def check_i3(
+    store: "LedgerStore", account: str, txns: list["TxnRow"], broker_positions: Mapping[str, Decimal | int],
+) -> list[Violation]:
     """I3, the account balances (a live account; a paper one's I3 is I7). Per security: the
-    broker's position as the last pull wrote it equals Σ open(g, s) over the account's
-    groups plus the unowned remainder's Σ q(t). The detail names each group's part — the
-    assignment ``blocked_no_position``'s page carries (``ORDERS.md`` §7.5)."""
-    broker: dict[str, Decimal] = {}
-    for p in await store.get_positions(account):
-        qty = abs(p.quantity or _ZERO)
-        broker[p.security_id] = -qty if (p.quantity_direction or "").lower() == "short" else qty
+    broker's position, read fresh (``broker_positions``; never the stored ``positions``
+    table), equals Σ open(g, s) over the account's groups plus the unowned remainder's
+    Σ q(t). The detail names each group's part — the assignment ``blocked_no_position``'s
+    page carries (``ORDERS.md`` §7.5)."""
+    broker = {sid: Decimal(qty) for sid, qty in broker_positions.items()}
     by_group = signed_open_by_group(t for t in txns if t.trade_group_id is not None)
     unowned = signed_open(t for t in txns if t.trade_group_id is None)
     names = await _group_names(store, by_group)
@@ -546,6 +587,7 @@ async def _bare_future_securities(store: "LedgerStore", txns: list["TxnRow"]) ->
 
 __all__ = [
     "DEFAULT_SYNC_INTERVAL",
+    "CheckResult",
     "Violation",
     "check_i1",
     "check_i3",
@@ -557,4 +599,5 @@ __all__ = [
     "pnl_crosscheck",
     "recompute",
     "run",
+    "signed_broker_positions",
 ]

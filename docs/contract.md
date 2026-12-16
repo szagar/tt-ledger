@@ -5,7 +5,7 @@ specification of record). It says what the ledger accepts, what it publishes, wh
 corrections it offers and which invariants it guarantees. It is versioned with the package:
 a change to any guarantee here is a change to this document and to the version first.
 
-The tag is defined in zts-lab `ORDERS.md` §5.6 (*tt-ledger's readers-and-checks tag*), with the
+The tag is defined in zts-lab `ORDERS.md` §5.6 (at `spec-2026-12-16c`) (*tt-ledger's readers-and-checks tag*), with the
 invariants' forms in §5.5, and by `decisions/0069` and `decisions/0072`. This tag makes **one
 change to the write path**: a registered fill opens or closes by its own group's signed net
 (`decisions/0069`). Everything else in it is this document, a check or a read.
@@ -42,9 +42,12 @@ replay or a restart adds nothing (I1). *True at this tag.*
   row tt-ledger synthesizes for a missing one, `lapse-…`).
 - The order identity fields of `decisions/0022` and `trade.joined`.
 
-A **position snapshot is upserted, never cleared**: a position the broker stops reporting keeps
-its last row until a later snapshot or a positions rebuild writes it. I3 reads that table, so
-a stale row reads as a difference (§4, I3).
+**Caveat, true at this tag: a position snapshot is upserted, never cleared.** A position the
+broker stops reporting keeps its last row in `positions` until a later snapshot reports it again
+or a positions rebuild writes it (`PositionRepository.upsert`). The stored table can therefore
+hold a **stale row**. Removing such rows on the pull would be a second write-path change, which
+this tag does not make. So nothing that checks the broker reads that table: I3 compares a
+**fresh read** of the broker's positions (§4). *Due at stage 2:* the stale row's end.
 
 ## 2. Reads
 
@@ -91,7 +94,8 @@ Each has a contract test, run on the in-memory and the SQL store alike
 | `account_activity(account, **filter)` | `[ActivityRow]` | `order_trade_group_id` is the registration |
 | `transactions(**filter)` | `([TransactionDetailRow], total)` | paged, newest first |
 | `transaction_value_total(account)` | `Decimal` | Σ `value` as stored: the paper-balance primitive |
-| `positions(account)` | `[PositionRow]` | the broker's snapshot for a live account; the rebuild from transactions for a paper one |
+| `positions(account)` | `[PositionRow]` | the broker's snapshot as last pulled for a live account, which can hold a stale row (§1); the rebuild from transactions for a paper one |
+| `read_broker_positions(account)` | `{security_id: Decimal}` | the broker's positions **read now** (`GET /accounts/{a}/positions`, read-only) through the client's broker connection, signed long + / short −: what `check` takes for I3. Raises with no broker client or on a failed read |
 
 The commands zts-live calls are `open_trade_group`, `record_order`, `mark_unfilled`,
 `import_transactions`, `rebuild_positions` and `reconcile`. The SDK also offers `check`
@@ -172,22 +176,41 @@ corrected paper group reads as a difference.
 
 ## 4. Invariants
 
-`tt_ledger.checks.run(store, account, *, session_date)` returns `[Violation]`, each
-`{invariant, account, security_id, group_id, expected, actual, detail}`:
+`tt_ledger.checks.run(store, account, *, session_date, broker_positions=None)` returns a
+`CheckResult`. It is a list of `Violation`, each
+`{invariant, account, security_id, group_id, expected, actual, detail}`, and it has an
+`unread` list: the invariants neither checked nor violated this run. A clean run is an empty
+result with an empty `unread`.
+
+**I3's broker side is a fresh read** (the operator, 2026-12-16):
+
+- `broker_positions` is the broker's position per `security_id`, signed, read from the broker
+  when the check runs (`signed_broker_positions` turns `get_positions`' rows into it); a
+  security it omits is flat.
+- It is never the stored `positions` table, which can hold a stale row (§1).
+- With no `broker_positions`, I3 on a live account is **unread**: `"I3"` in `unread`, neither a
+  pass nor a violation. The library never falls back to the stored table.
+
+Further:
 
 - `security_id` and `group_id` (the public UUID) are None where the invariant has none.
 - The runner writes nothing. I7's recomputation runs in an in-memory store.
 - **Tolerance: exact equality.** Quantities are integers. Money is `Decimal` at the store's
   scale, compared unrounded.
-- `tt-ledger check --account A [--session-date D]` prints each violation and exits 1 on any.
+- `tt-ledger check --account A [--session-date D]` reads a live account's positions itself, with
+  tt-ledger's tastytrade client and the login's credentials from `accounts.toml`, read-only. It
+  prints each violation, and each unread invariant with the read's error.
+  - **Exit codes:** 0 clean; 1 on any violation; 2 when nothing was violated but an invariant
+    was unread (a failed read), which is not a pass.
 - zts-live runs the checks as `ledger-check` under the read role, after the day's last sync and
-  at `ledger.i5.deadline`. It pages each violation on `ledger-health`'s channel.
+  at `ledger.i5.deadline`, passing the positions it reads fresh. It pages each violation on
+  `ledger-health`'s channel.
 
 | | Stage-1 form (zts-lab `ORDERS.md` §5.5) | Runs in | At this tag |
 |---|---|---|---|
 | **I1** a fill or transaction applied once | transaction and fill ids unique; for a live order, per order and security, Σ fill quantity = Σ \|q(t)\| of its `Trade` rows, and ≤ its legs' quantity. A paper account checks only the ids. A live order is checked once it has a fill row, or a `Trade` row older than `ledger.sync_interval` | tt-ledger | true: check and property test |
 | **I2** projections a function of the facts | the same facts in any order, with duplicates, give the same projections | tt-ledger | true: property test only (`tests/test_invariants_property.py`) |
-| **I3** the account balances | a live account's `positions`, signed, equal Σ open(g, s) over its groups plus the unowned remainder's Σ q(t). The detail names each group's part | tt-ledger | true |
+| **I3** the account balances | a live account's broker positions, **read fresh when the check runs** and signed, equal Σ open(g, s) over its groups plus the unowned remainder's Σ q(t). The detail names each group's part. Without a fresh read: `unread` | tt-ledger | true |
 | **I4** net is gross less fees | per transaction n = v − f; per closed position `pnl_net` = `realized_pnl` − `fees`; per closed group `total_fees` = Σ f and `pnl_net` = Σ n. A row with no `value` (a synthesized lapse) and a bare-future group are outside the last two | tt-ledger | true |
 | **I5** an expired leg closed by the deadline | Σ q(t) = 0 on every security past its expiry. Each settlement row has a named price: a broker row names the broker, a composed row (`lapse-…`, `paper-…`) must carry its price | tt-ledger | true |
 | **I6** platform orders and fills in their trade | joins the order event log, on `order_transactions` | zts-live | read shipped |
@@ -196,8 +219,8 @@ corrected paper group reads as a difference.
 | **I9** another origin's order in a trade only by a recorded path | joins the order event log, on `group_orders` | zts-live | read shipped |
 | **reopened** | a registered fill reopened a group no longer open, reported for its session | tt-ledger | true |
 
-**Caveat on I3 at this tag:** the pull never clears a position the broker no longer reports
-(§1). I3 is exact against the `positions` table as written.
+**Caveat:** the stored `positions` table can hold a stale row (§1), which is why I3 never
+reads it.
 
 ## 5. The public surface
 
@@ -223,11 +246,11 @@ Everything else in tt-ledger is internal and may change between tags. That inclu
 
 ## 6. Changes
 
-- **`v0.2.0`** (the readers-and-checks tag, zts-lab `spec-2026-12-16`):
+- **`v0.2.0`** (the readers-and-checks tag, zts-lab `spec-2026-12-16c`):
   - this contract;
   - signed quantity in every read;
   - the four new reads;
-  - the invariant checks and `tt-ledger check`;
+  - the invariant checks and `tt-ledger check`, with I3 on a fresh broker read;
   - `decisions/0069` on the intent path, with `reopened`.
 
   No schema migration: `reopened` is a new value of the event-type string column.

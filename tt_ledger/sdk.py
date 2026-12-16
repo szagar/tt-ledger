@@ -52,7 +52,9 @@ from .store import make_store
 if TYPE_CHECKING:
     from typing import Callable
 
-    from .checks import Violation
+    from collections.abc import Mapping
+
+    from .checks import CheckResult
     from .identity import AccountMapper, SecurityResolver
     from .ingest.broker import BalanceMessage, BrokerClient, BrokerTransaction
     from .ingest.reconcile import SettlementPriceResolver
@@ -549,12 +551,32 @@ class LedgerClient:
         return await pnl_crosscheck(self._store, account)
 
     async def check(
-        self, account: str, *, session_date: "date", now: "datetime | None" = None,
-    ) -> "list[Violation]":
-        """The invariant checks' runner, read-only (``tt_ledger.checks.run``)."""
+        self,
+        account: str,
+        *,
+        session_date: "date",
+        now: "datetime | None" = None,
+        broker_positions: "Mapping[str, Decimal | int] | None" = None,
+    ) -> "CheckResult":
+        """The invariant checks' runner, read-only (``tt_ledger.checks.run``). I3 compares
+        ``broker_positions`` — the broker's positions read fresh by the caller,
+        ``{security_id: signed qty}`` — and is ``unread`` without them."""
         from .checks import run
 
-        return await run(self._store, account, session_date=session_date, now=now)
+        return await run(
+            self._store, account, session_date=session_date, now=now, broker_positions=broker_positions,
+        )
+
+    async def read_broker_positions(self, account: str) -> "dict[str, Decimal]":
+        """The broker's positions for ``account`` read now (``GET /accounts/{a}/positions``,
+        read-only) through this client's broker connection, as ``check`` takes them. Raises
+        when no broker client was given or the read fails."""
+        from .checks import signed_broker_positions
+
+        if self._client is None:
+            raise RuntimeError("no broker client: pass client= to LedgerClient to read positions")
+        positions = await self._client.get_positions(self._accounts.to_account_number(account))
+        return signed_broker_positions(positions, self._resolver)
 
     async def position(self, account: str, security_id: str) -> "PositionRow | None":
         return await self._store.get_position(account, security_id)

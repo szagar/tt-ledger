@@ -14,7 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from tt_ledger.checks import check_i1, check_i3, check_i4, check_i5, check_i7, run
+from tt_ledger.checks import (
+    CheckResult,
+    check_i1,
+    check_i3,
+    check_i4,
+    check_i5,
+    check_i7,
+    run,
+    signed_broker_positions,
+)
 from tt_ledger.identity import AccountMapper, PassthroughResolver
 from tt_ledger.ingest.broker import BrokerPosition, BrokerTransaction
 from tt_ledger.ingest.mock_broker import MockTastyTradeClient
@@ -103,7 +112,15 @@ async def _live_spread(store, *, close: bool = False):  # noqa: ANN001
 
 async def test_a_consistent_live_account_has_no_violation(store):
     await _live_spread(store, close=True)
-    assert await run(store, "main", session_date=NEXT, now=T0 + timedelta(days=1)) == []
+    result = await run(store, "main", session_date=NEXT, now=T0 + timedelta(days=1), broker_positions={})
+    assert isinstance(result, CheckResult)
+    assert result == [] and result.unread == []
+
+
+async def test_without_a_fresh_broker_read_i3_is_unread_never_a_pass(store):
+    await _live_spread(store)
+    result = await run(store, "main", session_date=EXPIRY, now=T0 + timedelta(days=1))
+    assert result == [] and result.unread == ["I3"]
 
 
 async def test_the_runner_writes_nothing():
@@ -173,16 +190,41 @@ async def test_i1_waits_one_sync_interval_for_a_transaction_without_fills(store)
 
 async def test_i3_names_each_groups_part_when_the_broker_disagrees(store):
     ledger, broker, accounts, group_id = await _live_spread(store)
-    broker.set_positions("ACCT1", [BrokerPosition(
-        account_number="ACCT1", symbol=SHORT, quantity=Decimal("2"), quantity_direction="Short",
-        instrument_type="Equity Option", underlying_symbol="XSP",
-    )])  # a short the ledger has no fact of (a hand order not yet pulled)
-    await sync_positions(store, "main", client=broker, accounts=accounts, resolver=PassthroughResolver())
-    found = await check_i3(store, "main", await store.get_account_transactions("main"))
+    broker.set_positions("ACCT1", [
+        BrokerPosition(account_number="ACCT1", symbol=SHORT, quantity=Decimal("2"), quantity_direction="Short",
+                       instrument_type="Equity Option", underlying_symbol="XSP"),
+        BrokerPosition(account_number="ACCT1", symbol=LONG, quantity=Decimal("1"), quantity_direction="Long",
+                       instrument_type="Equity Option", underlying_symbol="XSP"),
+    ])  # one more short than the ledger has a fact of (a hand order not yet pulled)
+    fresh = signed_broker_positions(await broker.get_positions("ACCT1"), PassthroughResolver())
+    found = await check_i3(store, "main", await store.get_account_transactions("main"), fresh)
     assert len(found) == 1
     v = found[0]
     assert (v.invariant, v.security_id, v.expected, v.actual) == ("I3", SHORT, -2, -1)
     assert f"{group_id}: -1" in v.detail and "unowned +0" in v.detail
+
+
+async def test_i3_reads_the_fresh_positions_never_the_stored_table(store):
+    """The pull upserts and never clears a position the broker stopped reporting, so the stored
+    table keeps a stale row (zts-lab §5.6). I3 compares the fresh read only."""
+    ledger, broker, accounts, _ = await _live_spread(store)
+    _fill(broker, "X-1", SHORT, "Buy to Close", "-10", T0 + timedelta(hours=1))
+    _fill(broker, "X-2", LONG, "Sell to Close", "2", T0 + timedelta(hours=1))
+    broker.set_positions("ACCT1", [])
+    await _sync(store, accounts, broker)
+    stale = {p.security_id: p.quantity for p in await store.get_positions("main")}
+    assert stale == {SHORT: Decimal("1"), LONG: Decimal("1")}, "the stored rows the pull left behind"
+
+    fresh = signed_broker_positions(await broker.get_positions("ACCT1"))
+    assert fresh == {}
+    result = await run(store, "main", session_date=EXPIRY, now=T0 + timedelta(days=1), broker_positions=fresh)
+    assert result == [] and result.unread == []
+
+
+async def test_a_paper_accounts_i3_is_i7_and_never_unread(store):
+    await _paper_session(store)
+    result = await run(store, "paper_main", session_date=NEXT)
+    assert result == [] and result.unread == []
 
 
 # --------------------------------------------------------------------------------------- I4
@@ -291,7 +333,6 @@ async def test_i7_a_paper_account_equals_its_recomputation(store):
     ledger, group_id = await _paper_session(store)
     assert (await ledger.trade(group_id)).realized_pnl == Decimal("22")
     assert await check_i7(store, "paper_main") == []
-    assert await run(store, "paper_main", session_date=NEXT) == []
 
 
 async def test_i7_a_stored_figure_that_drifted_is_a_violation(store):
@@ -325,10 +366,26 @@ async def test_a_registered_fill_on_a_closed_group_is_reported_reopened(store):
 # ------------------------------------------------------------------------------- the CLI
 
 
-def test_the_cli_prints_each_violation_and_exits_non_zero(tmp_path: Path):
-    from typer.testing import CliRunner
+class _FakeBroker:
+    """A stand-in for tt-ledger's tastytrade client: answers ``get_positions`` from a list,
+    or fails it. No network."""
 
-    from tt_ledger.cli import build_app
+    def __init__(self, positions=None, fail: bool = False) -> None:  # noqa: ANN001
+        self.positions = positions or []
+        self.fail = fail
+        self.calls: list[str] = []
+
+    async def get_positions(self, account_number: str):  # noqa: ANN201
+        self.calls.append(account_number)
+        if self.fail:
+            raise RuntimeError("positions read refused (401)")
+        return list(self.positions)
+
+    async def close(self) -> None:
+        return None
+
+
+def _cli_setup(tmp_path: Path) -> tuple[list[str], str]:
     from tt_ledger.store.sql import SqlLedgerStore
 
     accounts_path = tmp_path / "accounts.toml"
@@ -345,11 +402,57 @@ def test_the_cli_prints_each_violation_and_exits_non_zero(tmp_path: Path):
         await store.dispose()
 
     asyncio.run(_seed())
+    return ["--url", url, "--accounts", str(accounts_path), "check", "--account", "main"], url
+
+
+_HELD = [
+    BrokerPosition(account_number="ACCT1", symbol=SHORT, quantity=Decimal("1"), quantity_direction="Short",
+                   instrument_type="Equity Option", underlying_symbol="XSP"),
+    BrokerPosition(account_number="ACCT1", symbol=LONG, quantity=Decimal("1"), quantity_direction="Long",
+                   instrument_type="Equity Option", underlying_symbol="XSP"),
+]
+
+
+def _with_broker(monkeypatch, fake: _FakeBroker) -> None:  # noqa: ANN001
+    from tt_ledger.ingest import tastytrade_client
+
+    monkeypatch.setattr(
+        tastytrade_client.TastyTradeClient, "from_login_config",
+        classmethod(lambda cls, config, **kw: fake),
+    )
+
+
+def test_the_cli_reads_the_brokers_positions_and_exits_by_the_result(tmp_path: Path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from tt_ledger.cli import build_app
+
+    args, _ = _cli_setup(tmp_path)
+    fake = _FakeBroker(_HELD)
+    _with_broker(monkeypatch, fake)
     runner = CliRunner()
-    args = ["--url", url, "--accounts", str(accounts_path), "check", "--account", "main"]
     clean = runner.invoke(build_app(), [*args, "--session-date", "2026-12-14"])
     assert clean.exit_code == 0, clean.output
-    assert "0 violation(s)" in clean.output
+    assert "0 violation(s)" in clean.output and "UNREAD" not in clean.output
+    assert fake.calls == ["ACCT1"], "one read-only positions read, by the account's number"
+
     dirty = runner.invoke(build_app(), [*args, "--session-date", "2026-12-15"])
     assert dirty.exit_code == 1
     assert dirty.output.count("I5 main") == 2
+
+    fake.positions = _HELD[:1]  # the broker no longer holds the long
+    off = runner.invoke(build_app(), [*args, "--session-date", "2026-12-14"])
+    assert off.exit_code == 1 and "I3 main" in off.output
+
+
+def test_a_failed_broker_read_leaves_i3_unread_and_exits_2(tmp_path: Path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from tt_ledger.cli import build_app
+
+    args, _ = _cli_setup(tmp_path)
+    _with_broker(monkeypatch, _FakeBroker(fail=True))
+    result = CliRunner().invoke(build_app(), [*args, "--session-date", "2026-12-14"])
+    assert result.exit_code == 2, result.output
+    assert "I3 main UNREAD" in result.output and "401" in result.output
+    assert "unread: I3" in result.output
