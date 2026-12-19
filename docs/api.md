@@ -38,6 +38,16 @@ class LedgerClient:
     async def position(self, account: str, security_id: str) -> PositionRow | None
     async def positions(self, account: str, *, open_only: bool = True) -> list[PositionRow]
     async def closed_positions(self, account: str, security_id: str | None = None) -> list[ClosedPositionRow]
+
+    # signed quantity + the checks (v0.2.0; docs/contract.md §2, §4)
+    async def signed_open_by_group(self, trade_group_ids: list[int]) -> dict[int, dict[str, int]]  # Σ q(t): long +, short −
+    async def group_positions(self, account: str) -> dict[int, dict[str, int]]                     # the same, every open group
+    async def order_transactions(self, tt_order_ids: list[str]) -> dict[str, list[OrderTxnRow]]    # for zts-live's I6/I8
+    async def group_orders(self, group_id: str) -> list[OrderRow]                                  # for zts-live's I9
+    async def pnl_crosscheck(self, account: str) -> list[PnlCrosscheckRow]                         # cash vs closed_positions; a list
+    async def read_broker_positions(self, account: str) -> dict[str, Decimal]                     # GET /accounts/{a}/positions now, read-only, signed
+    async def check(self, account: str, *, session_date: date,
+                    broker_positions: Mapping[str, Decimal] | None = None) -> CheckResult      # I1, I3 (fresh read, else unread), I4, I5, I7, reopened
     async def latest_balance(self, account: str) -> BalanceSnapshotRow | None
     async def balances(self, account: str, *, since: date | None = None, until: date | None = None) -> list[BalanceSnapshotRow]
 

@@ -42,6 +42,7 @@ tt-ledger sync --account main --since 2026-01-01        # pull (orders+transacti
 tt-ledger rebuild-positions --account main               # position/closed-position history from transactions
 tt-ledger trades list --needs-review
 tt-ledger positions --account main
+tt-ledger check --account main --session-date 2026-12-15   # the invariant checks, read-only (I3 reads the broker's positions now); exit 1 violation, 2 unread
 ```
 
 SQLite is the default store (`./ledger.db`); point elsewhere with `--url` or `TT_LEDGER_DATABASE_URL`
@@ -76,6 +77,7 @@ Switch to Postgres by changing one URL: `postgresql+asyncpg://…`. No code chan
 
 | Doc | Contents |
 |---|---|
+| [docs/contract.md](docs/contract.md) | **The contract** (v0.2.0): facts accepted, reads published (signed quantity), commands, invariants and their checks, the public surface |
 | [docs/design.md](docs/design.md) | Context, goals, architecture, deployment profiles |
 | [docs/glossary.md](docs/glossary.md) | Domain terminology (account, security_id, trade_group, …) |
 | [docs/schema.md](docs/schema.md) | Complete schema — tables, types, enums, Money type, views |

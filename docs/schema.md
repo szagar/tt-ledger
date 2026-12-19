@@ -118,7 +118,7 @@ equity-curve analysis); the latest row per account is the live view. Written thr
 | `OrderStatus` | `pending`, `submitted`, `working`, `filled`, `partially_filled`, `cancelled`, `rejected`, `expired` |
 | `TradeGroupStatus` | `open`, `closed`, `expired`, `assigned`, `exercised`, `mixed` |
 | `StrategyType` | `single`, `vertical`, `calendar`, `diagonal`, `iron_condor`, `iron_butterfly`, `straddle`, `strangle`, `butterfly`, `condor`, `ratio`, `covered`, `collar`, `custom`, `future`, `future_spread` |
-| `TradeGroupEventType` | `entry`, `partial_exit`, `full_exit`, `roll`, `adjustment`, `expiration`, `assignment`, `exercise` |
+| `TradeGroupEventType` | `entry`, `partial_exit`, `full_exit`, `roll`, `adjustment`, `expiration`, `assignment`, `exercise`, `reopened` (v0.2.0: a registered fill on a group no longer open, [contract.md](contract.md) §2.4) |
 | `ProductType` | `S`, `I`, `F`, `OS`, `OI`, `OF`, `CR` |
 
 ## Consolidated read model

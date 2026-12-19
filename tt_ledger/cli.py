@@ -279,6 +279,59 @@ def build_app():
 
         _run(_do())
 
+    @app.command("check")
+    def check(
+        ctx: typer.Context,
+        account: str = typer.Option(..., "--account", help="Account nickname."),
+        session_date: str | None = typer.Option(
+            None, "--session-date", help="ISO date of the session checked (default: today, UTC)."
+        ),
+    ) -> None:
+        """Run the invariant checks read-only (I1, I3, I4, I5, I7, reopened).
+
+        Exit 0 clean, 1 on any violation, 2 when nothing was violated but an invariant was unread.
+
+        For a live account I3 compares the broker's positions read now, read-only
+        (GET /accounts/{a}/positions, with the login's credentials from accounts.toml) — never
+        the stored positions table. A read that fails leaves I3 UNREAD: reported, neither a
+        pass nor a violation."""
+        from datetime import UTC, datetime
+
+        day = _parse_since(session_date) or datetime.now(UTC).date()
+        live = AccountMapper.from_toml(ctx.obj["accounts_path"]).env_for(account) != "paper"
+
+        async def _do():
+            broker_positions = None
+            read_error = None
+            if live:
+                try:
+                    reader = _open_client_for_sync(ctx, account)
+                    try:
+                        broker_positions = await reader.read_broker_positions(account)
+                    finally:
+                        await reader.close()
+                except Exception as exc:  # noqa: BLE001 - any failed read leaves I3 unread, never a pass
+                    read_error = str(exc) or type(exc).__name__
+            client = _open_client(ctx)
+            try:
+                result = await client.check(account, session_date=day, broker_positions=broker_positions)
+            finally:
+                await client.close()
+            return result, read_error
+
+        result, read_error = _run(_do())
+        for v in result:
+            console.print(escape(v.render()), soft_wrap=True)
+        for name in result.unread:
+            why = f": the broker's positions could not be read ({read_error})" if read_error else ""
+            console.print(escape(f"{name} {account} UNREAD{why}"), soft_wrap=True)
+        unread = f"; unread: {', '.join(result.unread)}" if result.unread else ""
+        console.print(f"{len(result)} violation(s) in {account} for {day}{unread}")
+        if result:
+            raise typer.Exit(code=1)
+        if result.unread:
+            raise typer.Exit(code=2)  # nothing violated, but not everything was read: not a pass
+
     @app.command("closed-positions")
     def closed_positions(
         ctx: typer.Context,

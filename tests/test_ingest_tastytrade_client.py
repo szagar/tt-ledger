@@ -210,7 +210,7 @@ async def test_authenticates_and_fetches_transactions():
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, request.url.path))
         if request.url.path == "/oauth/token":
-            assert request.headers["User-Agent"] == "tt-ledger/0.1.0"
+            assert request.headers["User-Agent"] == "tt-ledger/0.2.0"
             assert request.headers["Content-Type"] == "application/json"
             body = json.loads(request.content)
             assert body["grant_type"] == "refresh_token"
