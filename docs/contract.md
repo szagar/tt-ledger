@@ -1,4 +1,4 @@
-# The ledger's contract — `v0.2.0`
+# The ledger's contract — `v0.3.0`
 
 The ledger's one written contract (`decisions/0021` item 1, in zts-lab, which is the
 specification of record). It says what the ledger accepts, what it publishes, which
@@ -248,7 +248,7 @@ Everything else in tt-ledger is internal and may change between tags. That inclu
 
 ## 6. Changes
 
-- **Next tag** (zts-lab `decisions/0091`): `import_transactions` takes `rebuild_after`, which
+- **`v0.3.0`** (zts-lab `decisions/0091`): `import_transactions` takes `rebuild_after`, which
   rebuilds the positions of the securities it wrote and no others; `rebuild_positions` takes
   `security_ids`. Without them nothing changes. No schema migration.
 - **`v0.2.0`** (the readers-and-checks tag, zts-lab `spec-2026-12-16c`):

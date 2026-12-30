@@ -77,7 +77,7 @@ Switch to Postgres by changing one URL: `postgresql+asyncpg://…`. No code chan
 
 | Doc | Contents |
 |---|---|
-| [docs/contract.md](docs/contract.md) | **The contract** (v0.2.0): facts accepted, reads published (signed quantity), commands, invariants and their checks, the public surface |
+| [docs/contract.md](docs/contract.md) | **The contract** (v0.3.0): facts accepted, reads published (signed quantity), commands, invariants and their checks, the public surface |
 | [docs/design.md](docs/design.md) | Context, goals, architecture, deployment profiles |
 | [docs/glossary.md](docs/glossary.md) | Domain terminology (account, security_id, trade_group, …) |
 | [docs/schema.md](docs/schema.md) | Complete schema — tables, types, enums, Money type, views |
