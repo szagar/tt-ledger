@@ -6,7 +6,7 @@ Repositories depend on this Protocol, not on SQLAlchemy. One SQL implementation
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
@@ -83,6 +83,7 @@ class LedgerStore(Protocol):
     async def query_orders_with_ids(self, f: OrderFilter) -> list[tuple[int, OrderRow]]: ...
     async def unified_trades(self, f: TradeFilter) -> list[TradeRow]: ...
     async def account_activity(self, f: ActivityFilter) -> list[ActivityRow]: ...
+    async def last_activity_at(self, account: str) -> datetime | None: ...  # latest row with a security and a quantity
 
     # --- reads (order structure + paged transactions -- host UI drill-downs) ---
     async def get_group_orders_with_ids(self, trade_group_id: int) -> list[tuple[int, OrderRow]]: ...

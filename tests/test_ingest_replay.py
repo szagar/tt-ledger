@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import select
 
 from tt_ledger.identity import AccountMapper, PassthroughResolver
 from tt_ledger.ingest.broker import BrokerPosition, BrokerTransaction
@@ -671,7 +672,8 @@ async def test_resolver_multiplier_reaches_replay_pnl(store_url):
         await store.dispose()
 
 
-async def test_expired_option_lot_with_no_settlement_row_lapses(store_url):
+@pytest.mark.parametrize("security_ids", [None, ["OPT-QQQ-411"]], ids=["whole", "named"])
+async def test_expired_option_lot_with_no_settlement_row_lapses(store_url, security_ids):
     """Regression: OCC strike adjustments (QQQ 2024 special distribution) re-symbol a contract,
     so its settlement arrives under a DIFFERENT security_id and the original lot stayed 'open'
     forever. Once account activity moves a day past expiry, the lot lapses closed at 0."""
@@ -717,7 +719,7 @@ async def test_expired_option_lot_with_no_settlement_row_lapses(store_url):
             transaction_date=date_cls(2024, 2, 1),
         ))
         await sync_transactions(store, "main", client=client, accounts=accounts, resolver=OptionResolver())
-        await rebuild_positions_from_transactions(store, "main")
+        await rebuild_positions_from_transactions(store, "main", security_ids=security_ids)
 
         pos = await store.get_position("main", "OPT-QQQ-411")
         assert pos is not None and pos.quantity == Decimal("0")
@@ -771,3 +773,82 @@ async def test_open_option_lot_before_expiry_does_not_lapse(store_url):
         assert pos is not None and pos.quantity == Decimal("1")  # still open, expiry not lapsed
     finally:
         await store.dispose()
+
+
+# --- security_ids: only what a write touched (zts-lab decisions/0091) -------------------------
+
+
+async def _trades(store, accounts, resolver, *trades):
+    """(id, symbol, action, quantity, price, day) synced as the account's transactions."""
+    client = MockTastyTradeClient()
+    for tid, symbol, action, quantity, price, day in trades:
+        client.add_transaction(BrokerTransaction(
+            id=tid, account_number="ACCT1", symbol=symbol, instrument_type="Equity",
+            transaction_type="Trade", action=action, quantity=Decimal(quantity), price=Decimal(price),
+            executed_at=T0 + timedelta(days=day), transaction_date=(T0 + timedelta(days=day)).date(),
+        ))
+    await sync_transactions(store, "main", client=client, accounts=accounts, resolver=resolver)
+
+
+async def _projections(store, *symbols):
+    txns = models.Transaction.__table__
+    async with store._sessionmaker() as session:
+        links = (await session.execute(
+            select(txns.c.tt_transaction_id, txns.c.position_id, txns.c.closed_position_id).order_by(txns.c.id)
+        )).all()
+    return (
+        [await store.get_position("main", s) for s in symbols],
+        [await store.get_closed_positions("main", s) for s in symbols],
+        links,
+    )
+
+
+async def test_named_securities_alone_are_rebuilt_from_their_whole_history(sql_store, accounts, resolver):
+    first = [("T1", "AAPL", "Buy to Open", "10", "100", 0), ("T2", "MSFT", "Buy to Open", "5", "300", 0)]
+    await _trades(sql_store, accounts, resolver, *first)
+    await rebuild_positions_from_transactions(sql_store, "main")
+    then = [("T3", "AAPL", "Sell to Close", "10", "120", 1), ("T4", "AAPL", "Buy to Open", "2", "110", 2),
+            ("T5", "MSFT", "Sell to Close", "5", "310", 2)]
+    await _trades(sql_store, accounts, resolver, *first, *then)
+
+    result = await rebuild_positions_from_transactions(sql_store, "main", security_ids=["AAPL", "AAPL"])
+
+    assert (result.positions, result.errors) == (1, [])
+    aapl = await sql_store.get_position("main", "AAPL")
+    assert (aapl.quantity, aapl.average_open_price) == (Decimal("2"), Decimal("110"))
+    [closed] = await sql_store.get_closed_positions("main", "AAPL")
+    assert closed.realized_pnl == Decimal("200")
+    assert (await sql_store.get_position("main", "MSFT")).quantity == Decimal("5")  # not named: as it was
+    assert await sql_store.get_closed_positions("main", "MSFT") == []
+
+    await rebuild_positions_from_transactions(sql_store, "main", security_ids={"MSFT"})
+    named = await _projections(sql_store, "AAPL", "MSFT")
+    await rebuild_positions_from_transactions(sql_store, "main")
+    assert await _projections(sql_store, "AAPL", "MSFT") == named  # the whole rebuild changes nothing
+
+
+async def test_no_security_named_rebuilds_nothing_and_names_need_an_account(store, accounts, resolver):
+    await _trades(store, accounts, resolver, ("T1", "AAPL", "Buy to Open", "10", "100", 0))
+    assert (await rebuild_positions_from_transactions(store, "main", security_ids=[])).positions == 0
+    assert await store.get_position("main", "AAPL") is None
+    with pytest.raises(ValueError):
+        await rebuild_positions_from_transactions(store, security_ids=["AAPL"])
+    with pytest.raises(TypeError):
+        await rebuild_positions_from_transactions(store, "main", security_ids="AAPL")
+
+
+async def test_last_activity_is_the_accounts_latest_row_with_a_position_effect(store, sql_store, accounts, resolver):
+    for s in (store, sql_store):
+        await _last_activity(s, accounts, resolver)
+
+
+async def _last_activity(s, accounts, resolver):
+    assert await s.last_activity_at("main") is None
+    await _trades(s, accounts, resolver, ("T1", "AAPL", "Buy to Open", "1", "100", 0), ("T2", "MSFT", "Buy to Open", "1", "300", 3))
+    client = MockTastyTradeClient()
+    client.add_transaction(BrokerTransaction(
+        id="FEE", account_number="ACCT1", transaction_type="Money Movement", value=Decimal("-1"),
+        executed_at=T0 + timedelta(days=9), transaction_date=(T0 + timedelta(days=9)).date(),
+    ))
+    await sync_transactions(s, "main", client=client, accounts=accounts, resolver=resolver)
+    assert (await s.last_activity_at("main")).replace(tzinfo=UTC) == T0 + timedelta(days=3)

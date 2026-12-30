@@ -23,7 +23,8 @@ class LedgerClient:
     async def open_trade_group(self, account: str, *, strategy_type=None, bot=None, signal=None,
                                max_loss=None, ...) -> TradeRow                     # submit-time intent: confirmed + manually_attributed
     async def import_transactions(self, account: str, txns: list[BrokerTransaction], *,
-                                  source_system: str = "synthetic", reconcile_after: bool = True) -> SyncResult
+                                  source_system: str = "synthetic", reconcile_after: bool = True,
+                                  rebuild_after: bool = False) -> SyncResult
                                                                                    # host-injected records (e.g. paper settlements)
     async def apply_fill(self, evt: FillEvent) -> None                             # push path
     def stream_consumer(self, source: MessageSource, *, on_balance=None,
@@ -65,7 +66,7 @@ class LedgerClient:
 
     # maintenance (no broker pull)
     async def reconcile(self, account: str | None = None, *, since: date | None = None, dry_run: bool = False) -> SyncResult
-    async def rebuild_positions(self, account: str | None = None) -> SyncResult   # docs/ingestion.md → Replay
+    async def rebuild_positions(self, account: str | None = None, *, security_ids=None) -> SyncResult   # docs/ingestion.md → Replay
 ```
 
 This is what a host platform's services import directly (in-process, transactional). For a standalone

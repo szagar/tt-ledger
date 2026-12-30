@@ -113,6 +113,7 @@ async def synthesize_lapsed_settlements(
     settlement_price: "SettlementPriceResolver | None" = None,
     settle_after: timedelta = DEFAULT_SETTLE_AFTER,
     dry_run: bool = False,
+    written: "set[str] | None" = None,
 ) -> "list[TxnRow]":
     """Synthesize the MISSING broker settlement rows for open lots past expiry — per group.
 
@@ -272,6 +273,8 @@ async def synthesize_lapsed_settlements(
             by_group.setdefault(group.pk, []).append(ActivityRow(trade_group_id=group.pk, **common))
 
     if synthesized and not dry_run:
+        if written is not None:
+            written.update(t.security_id for t in synthesized)
         await store.upsert_transactions(synthesized)
         for group in open_groups:
             rows = by_group.get(group.pk)
@@ -780,6 +783,7 @@ async def reconcile(
     settlement_price: "SettlementPriceResolver | None" = None,
     settle_after: timedelta = DEFAULT_SETTLE_AFTER,
     dry_run: bool = False,
+    written: "set[str] | None" = None,
 ) -> "SyncResult":
     """Link → group → classify → create trade_groups, for ``account`` (every account with
     activity in range when ``account`` is omitted).
@@ -791,6 +795,9 @@ async def reconcile(
     ``dry_run`` skips the trade_group-creation writes (upsert, attach, attribution, event) but
     still runs the link step — deterministic exact-match linking is always safe to apply, and
     skipping it would make the dry-run preview undercount candidates.
+
+    ``written`` collects the securities of the settlements this pass synthesizes: new transactions
+    the positions do not show until those securities are rebuilt.
     """
     result = SyncResult()
     accounts = [account] if account is not None else await _accounts_with_activity(store, since)
@@ -816,6 +823,7 @@ async def reconcile(
                 settlement_price=settlement_price,
                 settle_after=settle_after,
                 dry_run=dry_run,
+                written=written,
             )
             result.transactions += len(synthesized)
 

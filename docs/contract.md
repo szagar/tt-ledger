@@ -98,7 +98,9 @@ Each has a contract test, run on the in-memory and the SQL store alike
 | `read_broker_positions(account)` | `{security_id: Decimal}` | the broker's positions **read now** (`GET /accounts/{a}/positions`, read-only) through the client's broker connection, signed long + / short −: what `check` takes for I3. Raises with no broker client or on a failed read |
 
 The commands zts-live calls are `open_trade_group`, `record_order`, `mark_unfilled`,
-`import_transactions`, `rebuild_positions` and `reconcile`. The SDK also offers `check`
+`import_transactions` (with `rebuild_after`, the positions of every security it wrote are rebuilt in
+the same call), `rebuild_positions` (whole, or only the `security_ids` named) and `reconcile`. A failed
+reconcile or rebuild is in the result's `errors`, not raised, so the caller reads them. The SDK also offers `check`
 (§4).
 
 The `rows` helpers `action_nets_as_trade` and `is_position_removal` read the action's label.
@@ -246,6 +248,9 @@ Everything else in tt-ledger is internal and may change between tags. That inclu
 
 ## 6. Changes
 
+- **Next tag** (zts-lab `decisions/0091`): `import_transactions` takes `rebuild_after`, which
+  rebuilds the positions of the securities it wrote and no others; `rebuild_positions` takes
+  `security_ids`. Without them nothing changes. No schema migration.
 - **`v0.2.0`** (the readers-and-checks tag, zts-lab `spec-2026-12-16c`):
   - this contract;
   - signed quantity in every read;

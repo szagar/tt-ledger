@@ -871,6 +871,14 @@ class SqlLedgerStore:
         rows = await self.group_member_transactions(trade_group_ids=trade_group_ids)
         return _net_open_magnitudes(rows)
 
+    async def last_activity_at(self, account: str) -> datetime | None:
+        txns = models.Transaction.__table__
+        stmt = select(func.max(txns.c.executed_at)).where(
+            txns.c.account == account, txns.c.security_id.is_not(None), txns.c.quantity.is_not(None),
+        )
+        async with self._sessionmaker() as session:
+            return (await session.execute(stmt)).scalar()
+
     async def account_activity(self, f: ActivityFilter) -> list[ActivityRow]:
         txns = models.Transaction.__table__
         orders = models.Order.__table__
@@ -896,6 +904,8 @@ class SqlLedgerStore:
             stmt = stmt.where(txns.c.executed_at < _day_start(f.end) + timedelta(days=1))
         if f.unreconciled_only:
             stmt = stmt.where(txns.c.order_id.is_(None))
+        if f.security_ids is not None:
+            stmt = stmt.where(txns.c.security_id.in_(f.security_ids))
         async with self._sessionmaker() as session:
             rows = (await session.execute(stmt)).all()
         return [_mapping_to(ActivityRow, r, origin=Origin, review_status=ReviewStatus) for r in rows]

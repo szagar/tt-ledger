@@ -52,7 +52,7 @@ from .store import make_store
 if TYPE_CHECKING:
     from typing import Callable
 
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from .checks import CheckResult
     from .identity import AccountMapper, SecurityResolver
@@ -257,6 +257,7 @@ class LedgerClient:
         *,
         source_system: str = "synthetic",
         reconcile_after: bool = True,
+        rebuild_after: bool = False,
     ) -> "SyncResult":
         """Inject host-generated transactions — e.g. a paper account's synthetic settlements
         (expiration / cash-settled exercise), which have no broker feed behind them.
@@ -265,18 +266,33 @@ class LedgerClient:
         stable deterministic id (e.g. ``paper-exp-<security>-<date>``) so re-imports are no-ops.
         ``reconcile_after`` (default) immediately routes the new rows — an expiration row lands
         on its open trade_group with the proper lifecycle event/status via the normal reconcile
-        machinery."""
+        machinery.
+
+        ``rebuild_after`` also rebuilds ``positions``/``closed_positions`` for every security this
+        call wrote a transaction in, the settlements its reconcile synthesizes for OTHER, expired
+        contracts included, and for no others: the caller names nothing, and the time does not
+        grow with the account's other securities. One result covers all of it: a failed reconcile
+        or rebuild is in ``errors``, and the same call again rebuilds the rows it was given. A
+        settlement synthesized by the failed call is not synthesized twice, so its security waits
+        for a whole ``rebuild_positions``; ``check`` (I7) reports it."""
         from .repositories import TransactionRepository
 
         await ensure_account(self._store, self._accounts, account, self._ensured_accounts)
         result = SyncResult()
+        written: set[str] = set()
         result.transactions = await TransactionRepository(self._store, resolver=self._resolver).upsert(
-            txns, account=account, source_system=source_system,
+            txns, account=account, source_system=source_system, written=written,
         )
         if reconcile_after:
-            rec = await reconcile(self._store, account, settlement_price=self._settlement_price)
+            rec = await reconcile(
+                self._store, account, settlement_price=self._settlement_price, written=written,
+            )
             result.trade_groups = rec.trade_groups
             result.errors.extend(rec.errors)
+        if rebuild_after:
+            rebuilt = await rebuild_positions_from_transactions(self._store, account, security_ids=written)
+            result.positions = rebuilt.positions
+            result.errors.extend(rebuilt.errors)
         return result
 
     async def apply_fill(self, evt: "FillEvent") -> None:
@@ -642,10 +658,16 @@ class LedgerClient:
             dry_run=dry_run,
         )
 
-    async def rebuild_positions(self, account: str | None = None) -> "SyncResult":
+    async def rebuild_positions(
+        self, account: str | None = None, *, security_ids: "Iterable[str] | None" = None,
+    ) -> "SyncResult":
         """Rebuild ``positions``/``closed_positions`` from transaction history
-        (``ingest/replay.py``) -- no broker pull, safe to re-run any time after ``sync``."""
-        return await rebuild_positions_from_transactions(self._store, account)
+        (``ingest/replay.py``) -- no broker pull, safe to re-run any time after ``sync``.
+
+        ``security_ids`` rebuilds only those of ``account``. A writer of transactions does not
+        need it: ``import_transactions(rebuild_after=True)`` rebuilds what it wrote.
+        A failure is in the result's ``errors``, not raised."""
+        return await rebuild_positions_from_transactions(self._store, account, security_ids=security_ids)
 
     async def recompute_futures_pnl(self, account: str | None = None, *, dry_run: bool = False) -> list[dict]:
         """Re-stamp ``realized_pnl`` on futures-containing groups under the price-based

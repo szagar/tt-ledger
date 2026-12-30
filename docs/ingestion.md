@@ -204,6 +204,13 @@ and every completed open→close lifecycle by replaying it forward.
   "upserts" (app-level key, no DB unique constraint) on `(account, security_id, opened_at,
   closed_at)`, and `transactions.position_id` / `closed_position_id` re-link to the same ids
   every run.
+- **Or only what a write touched** — `security_ids` rebuilds those securities of one account, each
+  from its whole history. A security's lot depends on no other security's rows, so they come out as
+  a whole rebuild leaves them; the one account-wide input, the latest activity that says an expired
+  lot has lapsed, is read across every security.
+- **`import_transactions(rebuild_after=True)` does that for its own write** (zts-lab `decisions/0091`):
+  the securities of the rows it imported, and of the settlements its reconcile synthesized for other,
+  expired contracts, which a caller could not name.
 - `positions` stays the CURRENT (or most-recently-reopened) lot; `closed_positions` is the durable
   record of each completed round trip (`average_open_price`/`average_close_price`/`realized_pnl`/
   `holding_period_days`) that `positions` itself can't hold once a lot fully closes and reopens.
