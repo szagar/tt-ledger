@@ -23,8 +23,11 @@ from tt_ledger.ingest.broker import BrokerTransaction
 from tt_ledger.ingest.mock_broker import MockTastyTradeClient
 from tt_ledger.ingest.pull import sync_orders, sync_transactions
 from tt_ledger.ingest.reconcile import reconcile
-from tt_ledger.rows import ActivityFilter, TradeFilter
+from tt_ledger.rows import AccountRow, ActivityFilter, TradeFilter
+from tt_ledger.schema import metadata
+from tt_ledger.sdk import LedgerClient
 from tt_ledger.store.memory import InMemoryStore
+from tt_ledger.store.sql import SqlLedgerStore
 
 T0 = datetime(2026, 1, 5, 15, 0, tzinfo=UTC)
 
@@ -467,3 +470,77 @@ async def test_settle_after_default_is_unchanged_for_broker_accounts(store, acco
 
     await reconcile(store, "main")
     assert await _lapse_rows(store) == [], "expiry+1 activity must not lapse under the default"
+
+
+# --- import_transactions(rebuild_after=True): what the call wrote (zts-lab decisions/0091) ------
+
+
+def _fill(txn_id: str, symbol: str, executed_at: datetime) -> BrokerTransaction:
+    return BrokerTransaction(
+        id=txn_id, account_number="ACCT1", order_id=None, symbol=symbol, instrument_type="Equity",
+        transaction_type="Trade", action="Buy to Open", quantity=Decimal("3"), price=Decimal("190"),
+        net_value=Decimal("-570"), executed_at=executed_at, transaction_date=executed_at.date(),
+    )
+
+
+@pytest.fixture
+async def before(store_url, accounts, resolver):
+    """A short put held open in its group and in the positions: in memory, and on Postgres where one
+    is given. Not on SQLite, whose timestamps read back naive: lapse synthesis fails there."""
+    if store_url.startswith("sqlite"):
+        s = InMemoryStore()
+    else:
+        s = SqlLedgerStore(store_url)
+        async with s._engine.begin() as conn:
+            await conn.run_sync(metadata.drop_all)
+        await s.create_all()
+    await s.upsert_account(AccountRow(nickname="main", account_number="ACCT1", login="u"))
+    client = MockTastyTradeClient()
+    _trade(client, order_id="O-1", symbol=PUT_A, action="Sell to Open", quantity="1", net_value="250", executed_at=T0)
+    await _sync(s, accounts, resolver, client)
+    await reconcile(s, "main")
+    ledger = LedgerClient(s, accounts=accounts, resolver=resolver)
+    await ledger.rebuild_positions("main")
+    assert (await s.get_position("main", PUT_A)).quantity == Decimal("1")
+    yield ledger
+    if isinstance(s, SqlLedgerStore):
+        await s.dispose()
+
+
+async def test_a_fill_rebuilds_the_expired_contract_its_reconcile_settled(before):
+    store = before._store
+    later = datetime(2026, 2, 2, 15, 0, tzinfo=UTC)
+
+    result = await before.import_transactions("main", [_fill("F-1", "AAPL", later)], rebuild_after=True)
+
+    assert (result.positions, result.errors) == (2, [])
+    assert (await store.get_position("main", "AAPL")).quantity == Decimal("3")
+    assert (await store.get_position("main", PUT_A)).quantity == Decimal("0")
+    [closed] = await store.get_closed_positions("main", PUT_A)
+    assert (closed.average_close_price, closed.realized_pnl) == (Decimal("0"), Decimal("100"))
+    named = [await store.get_position("main", x) for x in ("AAPL", PUT_A)]
+    await before.rebuild_positions("main")
+    assert [await store.get_position("main", x) for x in ("AAPL", PUT_A)] == named
+
+
+async def test_naming_only_the_fills_own_security_leaves_the_settled_one_open(before):
+    later = datetime(2026, 2, 2, 15, 0, tzinfo=UTC)
+    await before.import_transactions("main", [_fill("F-1", "AAPL", later)])
+    await before.rebuild_positions("main", security_ids=["AAPL"])
+    assert (await before._store.get_position("main", PUT_A)).quantity == Decimal("1")  # why the ledger names them
+
+
+async def test_a_rebuild_that_fails_is_in_the_result_and_the_same_call_heals_it(before, monkeypatch):
+    store, fill = before._store, _fill("F-1", "AAPL", T0 + timedelta(days=1))
+    good = store.upsert_positions
+
+    async def refuse(rows):
+        raise RuntimeError("no write")
+
+    monkeypatch.setattr(store, "upsert_positions", refuse)
+    result = await before.import_transactions("main", [fill], rebuild_after=True)
+    assert (result.transactions, result.positions, result.errors) == (1, 0, ["main: no write"])
+    monkeypatch.setattr(store, "upsert_positions", good)
+    again = await before.import_transactions("main", [fill], rebuild_after=True)
+    assert (again.positions, again.errors) == (1, [])
+    assert (await store.get_position("main", "AAPL")).quantity == Decimal("3")

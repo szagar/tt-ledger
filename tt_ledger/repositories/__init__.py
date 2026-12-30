@@ -312,13 +312,18 @@ class TransactionRepository(_Repo):
         self._resolver = resolver
         self._securities = SecurityRepository(store)
 
-    async def upsert(self, txns: "list[BrokerTransaction]", *, account: str, source_system: str = "tastytrade") -> int:
+    async def upsert(
+        self, txns: "list[BrokerTransaction]", *, account: str, source_system: str = "tastytrade",
+        written: "set[str] | None" = None,
+    ) -> int:
         """sync_transactions core: upsert on tt_transaction_id, capturing the broker's order-id
         into tt_order_id (the deterministic txn->order link key — actually linking to the
         order's surrogate id is the reconcile pass's job, not this importer's).
 
         ``source_system`` distinguishes real broker feeds from host-injected synthetic records
-        (e.g. paper-account settlements imported via ``LedgerClient.import_transactions``)."""
+        (e.g. paper-account settlements imported via ``LedgerClient.import_transactions``).
+
+        ``written`` collects the canonical security ids of the rows."""
         if not txns:
             return 0
 
@@ -350,6 +355,8 @@ class TransactionRepository(_Repo):
                 )
             )
 
+        if written is not None:
+            written |= seen_security_ids
         await self._store.upsert_transactions(rows)
         return len(rows)
 

@@ -672,6 +672,7 @@ class ActivityFilter:
     start: date | None = None
     end: date | None = None
     unreconciled_only: bool = False
+    security_ids: list[str] | None = None  # only these securities; an empty list matches none
 
 
 @dataclass

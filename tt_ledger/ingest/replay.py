@@ -4,8 +4,10 @@ transaction history -- the only endpoint with a real historical record. ``sync_p
 authoritative event log of every position-affecting event, so replaying it forward can reconstruct
 quantity, cost basis, and every completed open->close lifecycle, not just the present moment.
 
-Full rebuild, not incremental: walks every position-affecting transaction for an account from
-scratch, in ``executed_at`` order, maintaining a running weighted-average-cost lot per security.
+From scratch, not incremental: walks every position-affecting transaction of a security from the
+first, for every security of an account or only those named (``security_ids``: what a write
+touched, zts-lab ``decisions/0091``; a security's lot depends on no other security's rows), in
+``executed_at`` order, maintaining a running weighted-average-cost lot per security.
 This makes multi-transaction partial closes trivially correct (no accumulator needs to persist
 between calls) and the whole thing idempotent by construction:
   - ``positions`` upserts on ``(account, security_id)`` -- same row, same surrogate id, every run.
@@ -53,19 +55,33 @@ from ..rows import ActivityFilter, ClosedPositionRow, PositionRow, SyncResult
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from ..rows import ActivityRow
     from ..store import LedgerStore
 
 
-async def rebuild_positions_from_transactions(store: "LedgerStore", account: str | None = None) -> "SyncResult":
+async def rebuild_positions_from_transactions(
+    store: "LedgerStore", account: str | None = None, *, security_ids: "Iterable[str] | None" = None,
+) -> "SyncResult":
     """Rebuild every (account, security) lot from transaction history. Each account's failure is
-    caught and recorded rather than aborting the rest, matching ``sync_all``/``reconcile``."""
+    caught and recorded rather than aborting the rest, matching ``sync_all``/``reconcile``.
+
+    ``security_ids`` rebuilds only those of ``account`` (which it needs), each from its whole
+    history: the same rows a whole rebuild writes for them, in a time that does not grow with the
+    account's other securities. An empty one rebuilds nothing."""
+    if security_ids is not None:
+        if account is None:
+            raise ValueError("security_ids needs an account")
+        if isinstance(security_ids, str):
+            raise TypeError("security_ids is a collection of ids, not one id")
+        security_ids = sorted(set(security_ids))
     result = SyncResult()
     accounts = [account] if account is not None else await _accounts_with_activity(store)
 
     for acct in accounts:
         try:
-            result.positions += await _rebuild_for_account(store, acct)
+            result.positions += await _rebuild_for_account(store, acct, security_ids)
         except Exception as exc:  # noqa: BLE001 - one account's failure must not abort the rest
             result.errors.append(f"{acct}: {exc}")
             logger.warning("replay failed for %s: %s", acct, exc)
@@ -78,8 +94,12 @@ async def _accounts_with_activity(store: "LedgerStore") -> list[str]:
     return sorted({row.account for row in activity})
 
 
-async def _rebuild_for_account(store: "LedgerStore", account: str) -> int:
-    activity = await store.account_activity(ActivityFilter(account=account))
+async def _rebuild_for_account(
+    store: "LedgerStore", account: str, security_ids: "list[str] | None" = None,
+) -> int:
+    if security_ids == []:
+        return 0
+    activity = await store.account_activity(ActivityFilter(account=account, security_ids=security_ids))
 
     by_security: dict[str, list["ActivityRow"]] = {}
     for row in activity:
@@ -87,8 +107,12 @@ async def _rebuild_for_account(store: "LedgerStore", account: str) -> int:
             continue  # cash-only movement (fee, transfer, dividend paid in cash) -- no position effect
         by_security.setdefault(row.security_id, []).append(row)
 
-    # deterministic "now" for lapse detection: the account's own latest activity, never wall-clock
-    last_activity = max((r.executed_at for rows in by_security.values() for r in rows), default=None)
+    # deterministic "now" for lapse detection: the account's own latest activity (every security's,
+    # whichever are rebuilt), never wall-clock
+    if security_ids is None:
+        last_activity = max((r.executed_at for rows in by_security.values() for r in rows), default=None)
+    else:
+        last_activity = await store.last_activity_at(account)
 
     for security_id, rows in by_security.items():
         rows.sort(key=lambda r: (r.executed_at, _closes_last(r)))

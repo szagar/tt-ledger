@@ -511,6 +511,16 @@ class InMemoryStore:
     async def get_open_position_groups(self, account: str | None = None) -> list[tuple[str, str, int]]:
         return open_position_groups(await self.group_member_transactions(account=account, open_only=True))
 
+    async def last_activity_at(self, account: str) -> datetime | None:
+        return max(
+            (
+                txn.executed_at for _, txn in self._transactions.all()
+                if txn.account == account and txn.security_id is not None
+                and txn.quantity is not None and txn.executed_at is not None
+            ),
+            default=None,
+        )
+
     async def account_activity(self, f: ActivityFilter) -> list[ActivityRow]:
         out = []
         for _, txn in self._transactions.all():
@@ -519,6 +529,8 @@ class InMemoryStore:
             if not _in_range(txn.executed_at, f.start, f.end):
                 continue
             if f.unreconciled_only and txn.order_id is not None:
+                continue
+            if f.security_ids is not None and txn.security_id not in f.security_ids:
                 continue
             order = self._orders.get(txn.order_id) if txn.order_id is not None else None
             group = self._trade_groups.get(txn.trade_group_id) if txn.trade_group_id is not None else None
